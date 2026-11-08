@@ -844,7 +844,12 @@ export const NetworkConfigSchema = z.object({
     .array(z.number().int().min(1).max(65535))
     .optional()
     .describe(
-      'macOS only: ports on localhost that sandboxed commands may connect to directly. Grants no binding or accepting. What listens there runs outside the sandbox.',
+      'Ports on localhost that sandboxed commands may connect to directly, on macOS and Linux. ' +
+        'Grants no binding or accepting. What listens there runs outside the sandbox. ' +
+        'Takes effect only when network restrictions are on. Linux: the sandbox has its own ' +
+        'network namespace, so each port is relayed from 127.0.0.1 and ::1 inside it to ' +
+        '127.0.0.1:<port> on the host; 3128 and 1080 are taken there by the proxy relays and ' +
+        'are skipped.',
     ),
   allowMachLookup: z
     .array(

@@ -33,7 +33,12 @@ describe.if(isLinux && bwrapCanNamespaceNetwork() && has('socat'))(
 
     beforeAll(() => {
       dir = realpathSync(mkdtempSync(join(tmpdir(), 'relays-listen-')))
-      for (const socket of ['http.sock', 'socks.sock']) {
+      for (const socket of [
+        'http.sock',
+        'socks.sock',
+        'host1.sock',
+        'host2.sock',
+      ]) {
         writeFileSync(join(dir, socket), '')
       }
       connectFirst = join(dir, 'connect-first.sh')
@@ -64,6 +69,7 @@ describe.if(isLinux && bwrapCanNamespaceNetwork() && has('socat'))(
         /** A directory put first on the PATH the sandbox starts with. */
         firstOnPath?: string
         allowAllUnixSockets?: boolean
+        hostPortSockets?: { port: number; socketPath: string }[]
       } = {},
     ): Promise<{ lines: string[]; ms: number }> {
       const socatPath = join(dir, 'socat-stand-in')
@@ -112,6 +118,27 @@ describe.if(isLinux && bwrapCanNamespaceNetwork() && has('socat'))(
       it(`waits for the relay on ${port} when it is the later one`, async () => {
         const later = `case "$1" in *:${port},*) sleep 0.15 ;; esac\nexec socat "$@"`
         expect((await run(later)).lines).toEqual(['3128 up', '1080 up'])
+      })
+    }
+
+    for (const binShell of shells) {
+      it(`waits for the relays of network.allowLocalPorts ports too, under ${binShell}`, async () => {
+        const later = `case "$1" in *:25432,* | *:25433,*) sleep 0.15 ;; esac\nexec socat "$@"`
+        const { lines } = await run(later, {
+          binShell,
+          // bash for /dev/tcp; the shell under test is the one srt runs.
+          command: `bash -c '${[25432, 25433]
+            .map(
+              p =>
+                `(exec 3<>/dev/tcp/127.0.0.1/${p}) 2>/dev/null && echo "${p} up" || echo "${p} refused"`,
+            )
+            .join('; ')}'`,
+          hostPortSockets: [
+            { port: 25432, socketPath: join(dir, 'host1.sock') },
+            { port: 25433, socketPath: join(dir, 'host2.sock') },
+          ],
+        })
+        expect(lines).toEqual(['25432 up', '25433 up'])
       })
     }
 
