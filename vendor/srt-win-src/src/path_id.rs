@@ -332,12 +332,7 @@ pub fn create_placeholder_chain(
         let r = if is_dir {
             std::fs::create_dir(&cur_raw)
         } else {
-            // `create_new` so a raced-in leaf is never truncated.
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&cur_raw)
-                .map(drop)
+            create_leaf_file(&cur_raw)
         };
         match r {
             Ok(()) => created.push(Placeholder {
@@ -376,6 +371,85 @@ pub fn create_placeholder_chain(
         }
     }
     Ok((cur_canon, created))
+}
+
+/// Create the empty leaf at `path`; fails if anything has the name
+/// (`create_new`, so a raced-in leaf is never truncated).
+///
+/// An elevated process's files belong to Administrators. At a drive
+/// root a later, non-elevated session of the same user may modify such
+/// a file but not its permissions, and its grant then fails for good.
+/// So there the file is given to the user: see [`may_be_given_to_user`].
+/// Set through the creating handle, since a path could be swapped for a
+/// link before a second open. Best effort: the file works as a
+/// placeholder whoever owns it.
+fn create_leaf_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::GENERIC_WRITE;
+    use windows::Win32::Storage::FileSystem::WRITE_OWNER;
+
+    let create = || {
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        open
+    };
+    let file = match create()
+        .access_mode(GENERIC_WRITE.0 | WRITE_OWNER.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        // WRITE_OWNER may be what was refused: a plain create may still work.
+        Err(_) => return create().open(path).map(drop),
+    };
+    let h = HANDLE(file.as_raw_handle());
+    let given = may_be_given_to_user(h).and_then(|may| {
+        if may {
+            crate::acl::set_handle_owner_current_user(h)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(e) = given {
+        eprintln!(
+            "srt-win: placeholder '{}' keeps its default owner: {e:#}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether the file just created through `h` can belong to this
+/// process's user without giving that user anything new: it sits
+/// directly under a drive root, and every signed-in user may modify it
+/// already. Elsewhere, as under `Program Files` or at a root that an
+/// administrator locked down, ownership would let the user rewrite a
+/// file that the folder protects. Decided on the handle: the path as
+/// typed may go through `subst`, a link or a mapped drive, or name a
+/// stream of an existing file.
+fn may_be_given_to_user(h: HANDLE) -> Result<bool> {
+    let user = crate::sid::current_user_sid()?;
+    let service = matches!(user.as_str(), "S-1-5-18" | "S-1-5-19" | "S-1-5-20");
+    let path = final_path_of(h)?;
+    Ok(!service
+        && is_child_of_drive_root(std::path::Path::new(&path))
+        && crate::acl::authenticated_users_may_modify(h, &path)?)
+}
+
+/// Whether `path` sits directly under a drive root (`C:\bin`).
+fn is_child_of_drive_root(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    matches!(
+        parts.next(),
+        Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    ) && matches!(parts.next(), Some(Component::RootDir))
+        // A colon names a stream, whose owner is that of the file it is in.
+        && matches!(parts.next(), Some(Component::Normal(name))
+            if !name.to_string_lossy().contains(':'))
+        && parts.next().is_none()
 }
 
 /// Open `path` with no data access (`dwDesiredAccess = 0`), full
@@ -883,6 +957,62 @@ mod tests {
         assert!(base.join("d").is_dir());
         assert!(dc.starts_with(r"\\?\"), "{dc}");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn only_a_drive_roots_own_children_are_given_to_the_user() {
+        for (path, expected) in [
+            (r"C:\bin", true),
+            (r"\\?\C:\bin", true),
+            (r"C:\", false),
+            (r"C:\a\bin", false),
+            (r"C:\Program Files\ClaudeCode\managed-settings.json", false),
+            (r"\\server\share\bin", false),
+            (r"C:bin", false),
+            (r"C:\ProgramData:x", false),
+        ] {
+            assert_eq!(
+                is_child_of_drive_root(std::path::Path::new(path)),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    /// Needs a drive root as Windows sets it up, and the right to create
+    /// a file there, both of which CI's runners have.
+    #[test]
+    fn a_placeholder_at_the_drive_root_belongs_to_the_user() {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let leaf = format!("{drive}\\srt-ph-root-{}", std::process::id());
+        let (canon, created) = match create_placeholder_chain(&leaf, false, |_| Ok(())) {
+            Ok(made) => made,
+            Err(e)
+                if e.root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                eprintln!("skipped: no right to create a file at {drive}\\");
+                return;
+            }
+            Err(e) => panic!("{e:#}"),
+        };
+        let owner = crate::acl::owner_of(&canon);
+        std::fs::remove_file(&leaf).unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(owner.unwrap(), crate::sid::current_user_sid().unwrap());
+    }
+
+    /// A drive letter of `subst` makes any folder look like a drive root.
+    #[test]
+    fn a_folder_below_the_root_is_not_taken_for_a_drive_root() {
+        use std::os::windows::io::AsRawHandle;
+        let at = std::env::temp_dir().join(format!("srt-ph-deep-{}", std::process::id()));
+        let file = std::fs::File::create(&at).unwrap();
+        let may = may_be_given_to_user(HANDLE(file.as_raw_handle()));
+        drop(file);
+        std::fs::remove_file(&at).unwrap();
+        assert!(!may.unwrap());
     }
 
     #[test]
