@@ -519,6 +519,15 @@ async function main(): Promise<void> {
             interrupted.signal.throwIfAborted()
             throw err
           }
+          // initialize() refuses on errors only, so its warnings (a missing
+          // seccomp helper among them) reach no one unless printed here. Linux
+          // only: macOS reports none, and on Windows asking again would probe
+          // srt-win a second time.
+          if (process.platform === 'linux') {
+            for (const warning of SandboxManager.checkDependencies().warnings) {
+              console.error(`Warning: ${warning}`)
+            }
+          }
 
           // Read config updates only now. The stream has been waiting
           // unread, so nothing the caller wrote meanwhile is lost, and an
