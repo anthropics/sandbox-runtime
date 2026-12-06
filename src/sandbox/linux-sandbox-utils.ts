@@ -3580,6 +3580,24 @@ export async function wrapCommandWithSandboxLinux(
     (setEnvVars !== undefined && Object.keys(setEnvVars).length > 0)
   const hasGitConfig = (gitSafeDirectories?.length ?? 0) > 0
 
+  const bwrapPid1 = seccompConfig?.bwrapPid1 === true
+  if (
+    bwrapPid1 &&
+    (!needsNetworkRestriction ||
+      Boolean(httpSocketPath) !== Boolean(socksSocketPath) ||
+      observeSocketPath ||
+      allowAllUnixSockets ||
+      allowNestedUserNamespaces ||
+      enableWeakerNestedSandbox ||
+      seccompConfig?.argv0)
+  ) {
+    throw new Error(
+      'seccomp.bwrapPid1 requires an isolated network with both or neither ' +
+        'proxy socket, both seccomp filters, ' +
+        'a standalone helper, fresh /proc and no observation',
+    )
+  }
+
   // Check if we need any sandboxing
   if (
     !needsNetworkRestriction &&
@@ -3622,6 +3640,9 @@ export async function wrapCommandWithSandboxLinux(
       )
 
       if (!applySeccompPrefix) {
+        if (bwrapPid1) {
+          throw new Error('seccomp.bwrapPid1 requires an apply-seccomp binary')
+        }
         logForDebugging(
           '[Sandbox Linux] apply-seccomp binary not available - unix socket blocking disabled. ' +
             'Install @anthropic-ai/sandbox-runtime globally for full protection.',
@@ -3717,12 +3738,13 @@ export async function wrapCommandWithSandboxLinux(
         }
 
         // Bind both sockets into the sandbox
-        bwrapArgs.push('--bind', httpSocketPath, httpSocketPath)
+        const proxyBind = bwrapPid1 ? '--ro-bind' : '--bind'
+        bwrapArgs.push(proxyBind, httpSocketPath, httpSocketPath)
         // When the mux serves both protocols, socksSocketPath is the same
         // file as httpSocketPath; bwrap rejects a duplicate --bind of the
         // same source→target.
         if (socksSocketPath !== httpSocketPath) {
-          bwrapArgs.push('--bind', socksSocketPath, socksSocketPath)
+          bwrapArgs.push(proxyBind, socksSocketPath, socksSocketPath)
         }
 
         // Add proxy environment variables
@@ -3825,7 +3847,7 @@ export async function wrapCommandWithSandboxLinux(
       ...capabilityArgs({
         euid,
         hasSetfcap,
-        usesSeccompHelper: applySeccompPrefix !== undefined,
+        usesSeccompHelper: !bwrapPid1 && applySeccompPrefix !== undefined,
       }),
     )
     if (!enableWeakerNestedSandbox) {
@@ -3843,6 +3865,11 @@ export async function wrapCommandWithSandboxLinux(
     // the variable is cleared after every other environment operation, which
     // bubblewrap applies in argument order, and helperEnvironmentPrefix sets it.
     bwrapArgs.push('--unsetenv', NESTED_USERNS_ENV)
+    if (bwrapPid1) {
+      // The helper is PID 1; bwrap prepares /proc and the mount namespace.
+      // Keep user namespace creation blocked by bwrap as well as seccomp.
+      bwrapArgs.push('--as-pid-1', '--disable-userns')
+    }
 
     // With no helper to refuse user namespaces, bubblewrap is asked to. Never
     // beside the helper, which makes one of its own, and not under
@@ -3882,26 +3909,38 @@ export async function wrapCommandWithSandboxLinux(
     if (!shell) {
       throw new Error(`Shell '${shellName}' not found in PATH`)
     }
-    bwrapArgs.push('--', shell, '-c')
-
-    // With network restrictions, route the command through buildSandboxCommand
-    // so socat starts before seccomp is applied. Otherwise invoke apply-seccomp
-    // directly if we have a binary.
-    if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
-      const sandboxCommand = buildSandboxCommand(
-        httpSocketPath,
-        socksSocketPath,
-        command,
-        applySeccompPrefix,
-        shell,
-        socatPath,
-      )
-      bwrapArgs.push(sandboxCommand)
-    } else if (applySeccompPrefix) {
-      const applySeccompCmd = applySeccompPrefix + quote([shell, '-c', command])
-      bwrapArgs.push(applySeccompCmd)
+    if (bwrapPid1) {
+      // Invoke the reaper directly, without a shell or relay sharing PID 1.
+      const helper = getApplySeccompBinaryPath(seccompConfig?.applyPath)
+      if (!helper) throw new Error('seccomp.bwrapPid1 helper is unavailable')
+      bwrapArgs.push('--', helper, '--bwrap-pid1')
+      if (httpSocketPath && socksSocketPath) {
+        bwrapArgs.push('--proxy', httpSocketPath, socksSocketPath)
+      }
+      bwrapArgs.push(shell, '-c', command)
     } else {
-      bwrapArgs.push(command)
+      bwrapArgs.push('--', shell, '-c')
+
+      // With network restrictions, route the command through buildSandboxCommand
+      // so socat starts before seccomp is applied. Otherwise invoke apply-seccomp
+      // directly if we have a binary.
+      if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
+        const sandboxCommand = buildSandboxCommand(
+          httpSocketPath,
+          socksSocketPath,
+          command,
+          applySeccompPrefix,
+          shell,
+          socatPath,
+        )
+        bwrapArgs.push(sandboxCommand)
+      } else if (applySeccompPrefix) {
+        const applySeccompCmd =
+          applySeccompPrefix + quote([shell, '-c', command])
+        bwrapArgs.push(applySeccompCmd)
+      } else {
+        bwrapArgs.push(command)
+      }
     }
 
     const wrappedCommand = renderBwrapInvocation(
