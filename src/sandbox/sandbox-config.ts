@@ -1136,6 +1136,14 @@ export const WindowsConfigSchema = z.object({
  */
 export const SeccompConfigSchema = z.object({
   applyPath: z.string().optional().describe('Path to the apply-seccomp binary'),
+  bwrapPid1: z
+    .boolean()
+    .optional()
+    .describe(
+      'Use bubblewrap to create the workload-only PID and mount namespaces. ' +
+        'Requires an isolated network, no violation observer, and a ' +
+        'standalone apply-seccomp binary implementing --bwrap-pid1.',
+    ),
   argv0: z
     .string()
     .optional()

@@ -2942,11 +2942,24 @@ async function wrapWithSandboxOnce(
   // Even with empty allowedDomains, we route through proxy so that:
   // 1. updateConfig() can enable network access for already-running processes
   // 2. The proxy blocks all requests when allowlist is empty
-  const needsNetworkProxy = hasNetworkConfig
+  const bwrapPid1 = getPlatform() === 'linux' && config?.seccomp?.bwrapPid1
+  const allowedDomains =
+    customConfig?.network?.allowedDomains ?? config?.network?.allowedDomains
+  // The PID 1 mode keeps an empty allowlist sealed for the lifetime of
+  // the command. A relay is only needed for a nonempty allowlist.
+  const needsNetworkProxy =
+    hasNetworkConfig && (!bwrapPid1 || (allowedDomains?.length ?? 0) > 0)
 
-  // Wait for network initialization only if proxy is actually needed
   if (needsNetworkProxy) {
     await waitForNetworkInitialization()
+    if (
+      bwrapPid1 &&
+      (!getLinuxHttpSocketPath() || !getLinuxSocksSocketPath())
+    ) {
+      throw new Error(
+        'seccomp.bwrapPid1 requires both initialized proxy sockets',
+      )
+    }
   }
 
   // INVARIANT: one wrap, one configuration. updateConfig() can run in any of
