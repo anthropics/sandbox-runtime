@@ -985,7 +985,14 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         socket.destroy()
       })
       socket.on('close', () => upstream.destroy())
-      upstream.on('close', () => socket.destroy())
+      // When the upstream ends the response, pipe() has already called
+      // socket.end(), which marks it writableEnded. Its buffered bytes are
+      // still draining to the client at that point — destroying here would
+      // discard them. Only destroy when the upstream closed without a clean
+      // end (e.g. a reset), where there is no flush to preserve.
+      upstream.on('close', () => {
+        if (!socket.writableEnded) socket.destroy()
+      })
     } catch (err) {
       logForDebugging(`Error handling CONNECT: ${err}`, { level: 'error' })
       // Same rule as the 502 path: once the MITM sniff's 200 is out, a
