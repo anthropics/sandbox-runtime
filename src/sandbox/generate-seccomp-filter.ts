@@ -2,7 +2,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as fs from 'node:fs'
 import { exec, execSync } from 'node:child_process'
-import { homedir } from 'node:os'
+import { endianness, homedir } from 'node:os'
 import { logForDebugging } from '../utils/debug.js'
 
 // Cache for path lookups (key: explicit path or empty string, value: resolved path or null)
@@ -137,6 +137,14 @@ function getVendorArchitecture(): string | null {
       return 'x64'
     case 'arm64':
       return 'arm64'
+    case 'ppc64':
+      // Node names 64-bit POWER `ppc64` in either byte order; the helpers are
+      // built for little-endian (ELFv2) POWER only.
+      if (endianness() === 'LE') return 'ppc64le'
+      logForDebugging(
+        `[SeccompFilter] Big-endian 64-bit POWER is not supported: the filters are built for ppc64le only.`,
+      )
+      return null
     case 'ia32':
       // ia32 multiplexes every socket operation through socketcall(), whose
       // sub-function argument the filter cannot inspect, so AF_UNIX is not
@@ -150,7 +158,7 @@ function getVendorArchitecture(): string | null {
       return null
     default:
       logForDebugging(
-        `[SeccompFilter] Unsupported architecture: ${arch}. Only x64 and arm64 are supported.`,
+        `[SeccompFilter] Unsupported architecture: ${arch}. Only x64, arm64 and ppc64le are supported.`,
       )
       return null
   }
@@ -179,6 +187,9 @@ function getLocalSeccompPaths(filename: string): string[] {
  *
  * Pre-built apply-seccomp binaries are organized by architecture:
  * - vendor/seccomp/{x64,arm64}/apply-seccomp
+ * - vendor/seccomp/ppc64le/apply-seccomp, built locally: release builds have
+ *   no POWER runner, and Bun has no POWER build, so
+ *   `npx tsx vendor/seccomp/build.ts` with libseccomp-dev installed
  *
  * Tries multiple paths for resilience:
  * 0. Explicit path provided via parameter (checked first if provided)

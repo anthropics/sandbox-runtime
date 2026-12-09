@@ -33,7 +33,15 @@ run([
 // arrays so that a command opted out of `namespaces` keeps `unix`. For the
 // builder's own architecture only: the generator can put a call its libseccomp
 // cannot name into a filter by number for that architecture alone.
-const target = arch === 'x64' ? 'x86_64' : 'aarch64'
+const targets: Record<string, { name: string; macro: string }> = {
+  x64: { name: 'x86_64', macro: 'defined(__x86_64__)' },
+  arm64: { name: 'aarch64', macro: 'defined(__aarch64__)' },
+  ppc64le: {
+    name: 'powerpc64le',
+    macro: 'defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)',
+  },
+}
+const { name: target, macro } = targets[arch]
 const bpf: Record<string, Buffer> = {}
 for (const rules of ['unix', 'namespaces']) {
   const tmp = join(OUT, `${target}.${rules}.bpf`)
@@ -46,7 +54,7 @@ rmSync(gen)
 const header = join(OUT, 'unix-block-bpf.h')
 writeFileSync(
   header,
-  `#if defined(__${target}__)\n` +
+  `#if ${macro}\n` +
     'static const unsigned char unix_block_bpf[] = {\n' +
     toCArray(bpf.unix) +
     '\n};\n' +

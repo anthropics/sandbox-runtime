@@ -3519,6 +3519,8 @@ async function generateFilesystemArgs(
  * Requirements for seccomp filtering:
  * - Pre-built apply-seccomp binaries are included for x64 and ARM64
  * - Pre-generated BPF filters are included for x64 and ARM64
+ * - ppc64le (64-bit little-endian POWER) is supported with an apply-seccomp
+ *   built locally by `npx tsx vendor/seccomp/build.ts` (Bun has no POWER build)
  * - Other architectures are not currently supported (no apply-seccomp binary available)
  * - To use sandboxing without Unix socket blocking on unsupported architectures,
  *   set allowAllUnixSockets: true in your configuration
