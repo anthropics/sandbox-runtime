@@ -1,9 +1,13 @@
 import { spawnSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
+import { endianness } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const nodeArchToDir: Record<string, string> = { x64: 'x64', arm64: 'arm64' }
+// Node names 64-bit POWER `ppc64` in either byte order. The helpers are built
+// for the little-endian (ELFv2) ABI only, so the directory says so.
+if (endianness() === 'LE') nodeArchToDir.ppc64 = 'ppc64le'
 
 /**
  * Common preamble for `vendor/<helper>/build.ts` scripts: platform

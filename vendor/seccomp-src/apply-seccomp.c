@@ -96,6 +96,9 @@
 #elif defined(__aarch64__)
 #  define SRT_AUDIT_ARCH AUDIT_ARCH_AARCH64
 #  define SRT_HAS_X32 0
+#elif defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)
+#  define SRT_AUDIT_ARCH AUDIT_ARCH_PPC64LE
+#  define SRT_HAS_X32 0
 #else
 #  define SRT_AUDIT_ARCH 0
 #  define SRT_HAS_X32 0
@@ -184,9 +187,10 @@ static const struct observe_call observe_calls[] = {
     { __NR_fchmodat2,  "fchmodat2",  1, -1, -1,  0, -1 },
     { __NR_fchownat,   "fchownat",   1, -1, -1,  0, -1 },
     { __NR_utimensat,  "utimensat",  1, -1, -1,  0, -1 },
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__powerpc64__)
     /* Legacy non-*at entry points: glibc/coreutils still call these directly
-     * on x86_64. aarch64 only ever had the *at forms. */
+     * on x86_64, and ppc64le has every one of them too. aarch64 only ever had
+     * the *at forms. */
     { __NR_open,       "open",       0, -1,  1, -1, -1 },
     { __NR_creat,      "creat",      0, -1, -1, -1, -1 },
     { __NR_unlink,     "unlink",     0, -1, -1, -1, -1 },
