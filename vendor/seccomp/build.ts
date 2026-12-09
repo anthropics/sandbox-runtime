@@ -66,6 +66,7 @@ run([
   '-o',
   join(OUT, 'apply-seccomp'),
   join(SRC, 'apply-seccomp.c'),
+  join(SRC, 'pid1-proxy.c'),
 ])
 run(['strip', join(OUT, 'apply-seccomp')])
 rmSync(header)

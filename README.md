@@ -1093,6 +1093,35 @@ npm run lint
 npm run format
 ```
 
+### Linux sandbox when nested namespaces are unavailable
+
+Set `seccomp.bwrapPid1: true` on hosts that permit bubblewrap's namespaces
+but forbid nested mount and PID namespaces after bubblewrap starts the
+workload. This mode requires a non-setuid installation of bubblewrap 0.8.0
+or later and a standalone `apply-seccomp` built from this tree. Bubblewrap
+creates the private mount, PID and network namespaces and mounts a fresh
+`/proc`. The helper acts as a non-dumpable PID 1 and its workload child keeps
+both existing seccomp filters. Bubblewrap also disables further user
+namespace creation.
+
+With a nonempty `network.allowedDomains` list, PID 1 relays the sandbox's
+loopback HTTP and SOCKS streams to the existing host policy proxy. The
+workload does not inherit the relay descriptors and no separate unfiltered
+relay process shares its PID namespace. The two relays share a limit of 64
+active connections. An empty allowlist blocks all network access for the
+lifetime of the command.
+
+The mode rejects an incomplete proxy configuration, violation observation,
+multicall seccomp helpers, and settings that relax the required isolation.
+It does not change the default mode.
+
+You can run both integration tests on Linux after building the CLI and helper.
+
+```bash
+SRT_TEST_APPLY_SECCOMP="$PWD/vendor/seccomp/$(node -p 'process.arch')/apply-seccomp" \
+  node --test test/sandbox/bwrap-pid1.integration.mjs
+```
+
 ### Building Seccomp Binaries
 
 The BPF filter and `apply-seccomp` loader are compiled from C source in `vendor/seccomp-src/` via `npm run build:seccomp` (Linux only; needs `gcc` and `libseccomp-dev`). CI runs it before tests on each Linux arch, and the release workflow builds both arches and bundles them into the published package.

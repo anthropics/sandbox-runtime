@@ -68,6 +68,7 @@
 #include <linux/audit.h>
 #include <linux/bpf_common.h>
 
+#include "pid1-proxy.h"
 #include "unix-block-bpf.h"
 
 #ifndef PR_SET_NO_NEW_PRIVS
@@ -670,13 +671,51 @@ static int reap_until(pid_t main_child) {
     }
 }
 
+static void run_filtered_workload(char **command_argv, int observer_fd,
+                                  int allow_nested_userns,
+                                  const struct sock_fprog *namespace_prog,
+                                  const struct sock_fprog *unix_prog) {
+    unsetenv("SRT_OBSERVE_SOCK");
+    unsetenv("SRT_ENCODED_CMD");
+    unsetenv("SRT_ALLOW_NESTED_USERNS");
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
+        die("apply-seccomp: prctl(PR_SET_NO_NEW_PRIVS)");
+    }
+    /* Best-effort: install the USER_NOTIF observation filter and hand its
+     * listener fd to the outer stub over the pre-fork socketpair. Runs after
+     * NO_NEW_PRIVS (required) and before the unix-block filter / exec so only
+     * the workload is observed. */
+    install_observe_filter(observer_fd);
+    /* Two filters, stacked: the kernel runs every installed filter and takes
+     * the most restrictive answer, so their order does not matter. Installing
+     * a filter is not among the calls this one refuses. */
+    if (!allow_nested_userns
+        && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, namespace_prog) < 0) {
+        die("apply-seccomp: prctl(PR_SET_SECCOMP, namespaces)");
+    }
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, unix_prog) < 0) {
+        die("apply-seccomp: prctl(PR_SET_SECCOMP)");
+    }
+
+    execvp(command_argv[0], command_argv);
+    die("apply-seccomp: execvp");
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <command> [args...]\n", argv[0]);
         return 1;
     }
 
-    char **command_argv = &argv[1];
+    int bwrap_pid1 = strcmp(argv[1], "--bwrap-pid1") == 0;
+    int proxy_enabled = bwrap_pid1 && argc > 2 && strcmp(argv[2], "--proxy") == 0;
+    int command_index = proxy_enabled ? 5 : bwrap_pid1 ? 2 : 1;
+    if (argc <= command_index) {
+        fputs("apply-seccomp: --bwrap-pid1 requires a command and both proxy paths "
+              "when --proxy is set\n", stderr);
+        return 1;
+    }
+    char **command_argv = &argv[command_index];
 
     /* Read once, from the environment the caller built; the worker's copy is
      * removed below. */
@@ -697,6 +736,36 @@ int main(int argc, char *argv[]) {
         .len = (unsigned short)(sizeof(namespace_block_bpf) / sizeof(struct sock_filter)),
         .filter = (struct sock_filter *)namespace_block_bpf,
     };
+
+    if (bwrap_pid1) {
+        /* Bubblewrap created the workload-only PID and mount namespaces
+         * before exec. Refuse a host /proc or a caller outside PID 1. */
+        char proc_self[2];
+        if (getpid() != 1
+            || readlink("/proc/self", proc_self, sizeof(proc_self)) != 1
+            || proc_self[0] != '1' || allow_nested_userns
+            || getenv("SRT_OBSERVE_SOCK") != NULL) {
+            fputs("apply-seccomp: --bwrap-pid1 requires isolated /proc "
+                  "and no observation or nested user namespaces\n", stderr);
+            return 1;
+        }
+        if (prctl(PR_SET_DUMPABLE, 0) < 0) {
+            die("apply-seccomp: prctl(PR_SET_DUMPABLE)");
+        }
+        struct pid1_proxy proxy = {0};
+        if (proxy_enabled && pid1_proxy_open(&proxy, argv[3], argv[4]) < 0) {
+            die("apply-seccomp: open PID 1 proxy listeners");
+        }
+        pid_t worker = fork();
+        if (worker < 0) die("apply-seccomp: fork(worker)");
+        if (worker > 0) {
+            install_forwarders(worker);
+            _exit(proxy_enabled ? pid1_proxy_reap(&proxy, worker) : reap_until(worker));
+        }
+        pid1_proxy_close_listeners(&proxy);
+        run_filtered_workload(command_argv, -1, 0, &namespace_prog, &prog);
+        return 1;
+    }
 
     /* ---- Optional observation: pre-fork setup --------------------------- */
     const char *observe_sock = getenv("SRT_OBSERVE_SOCK");
@@ -937,29 +1006,7 @@ int main(int argc, char *argv[]) {
     }
 
     /* ---- Worker (inner PID 2): apply seccomp and exec. ---- */
-    unsetenv("SRT_OBSERVE_SOCK");
-    unsetenv("SRT_ENCODED_CMD");
-    unsetenv("SRT_ALLOW_NESTED_USERNS");
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
-        die("apply-seccomp: prctl(PR_SET_NO_NEW_PRIVS)");
-    }
-    /* Best-effort: install the USER_NOTIF observation filter and hand its
-     * listener fd to the outer stub over the pre-fork socketpair. Runs after
-     * NO_NEW_PRIVS (required) and before the unix-block filter / exec so only
-     * the workload is observed. */
-    install_observe_filter(sp[1]);
-    /* Two filters, stacked: the kernel runs every installed filter and takes
-     * the most restrictive answer, so their order does not matter. Installing
-     * a filter is not among the calls this one refuses. */
-    if (!allow_nested_userns
-        && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &namespace_prog) < 0) {
-        die("apply-seccomp: prctl(PR_SET_SECCOMP, namespaces)");
-    }
-    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0) {
-        die("apply-seccomp: prctl(PR_SET_SECCOMP)");
-    }
-
-    execvp(command_argv[0], command_argv);
-    die("apply-seccomp: execvp");
+    run_filtered_workload(command_argv, sp[1], allow_nested_userns,
+                          &namespace_prog, &prog);
     return 1;
 }
