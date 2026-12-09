@@ -18,12 +18,13 @@ const helper = process.env.SRT_TEST_APPLY_SECCOMP
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const cli = join(root, 'dist/cli.js')
 
-test('bwrap PID 1 mode preserves mount, PID and seccomp isolation', () => {
+void test('bwrap PID 1 mode preserves mount, PID and seccomp isolation', () => {
   assert.ok(helper, 'Set SRT_TEST_APPLY_SECCOMP to the freshly built helper')
   const scratch = mkdtempSync(join(tmpdir(), 'srt-pid1-test-'))
   const settings = join(scratch, 'settings.json')
   const denied = join(scratch, 'read-only')
   try {
+    const hostTmp = mkdtempSync(join(scratch, 'host-'))
     writeFileSync(denied, 'original')
     const config = {
       network: { allowedDomains: [], deniedDomains: [] },
@@ -37,6 +38,11 @@ test('bwrap PID 1 mode preserves mount, PID and seccomp isolation', () => {
         [cli, '--settings', settings, '-c', command],
         {
           encoding: 'utf8',
+          env: {
+            ...process.env,
+            TMPDIR: hostTmp,
+            CLAUDE_CODE_TMPDIR: scratch,
+          },
           timeout: 15000,
         },
       )
@@ -46,11 +52,16 @@ test('bwrap PID 1 mode preserves mount, PID and seccomp isolation', () => {
       program,
       `
 import assert from 'node:assert/strict'
-import { openSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, openSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
-import { execFile, spawnSync } from 'node:child_process'
-import { createServer } from 'node:http'
-import { promisify } from 'node:util'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+assert.equal(process.env.SANDBOX_RUNTIME, '1')
+assert.equal(tmpdir(), ${JSON.stringify(scratch)})
+const workloadTemp = mkdtempSync(join(tmpdir(), 'workload-'))
+writeFileSync(join(workloadTemp, 'output'), 'written')
 for (const namespace of ['pid', 'mnt', 'net']) {
   assert.notEqual(readlinkSync('/proc/self/ns/' + namespace),
     ${JSON.stringify(
@@ -85,6 +96,13 @@ console.log('isolation verified')
     assert.equal(readFileSync(denied, 'utf8'), 'original')
     assert.equal(readFileSync(join(scratch, 'allowed'), 'utf8'), 'written')
 
+    const noFilesystemPolicy = run(
+      'printf "%s\\n" "$SANDBOX_RUNTIME" "$TMPDIR"',
+      { ...config, filesystem: { ...config.filesystem, disabled: true } },
+    )
+    assert.equal(noFilesystemPolicy.status, 0, noFilesystemPolicy.stderr)
+    assert.equal(noFilesystemPolicy.stdout, `1\n${hostTmp}\n`)
+
     assert.equal(run('exit 23').status, 23)
 
     const unfiltered = run('echo UNEXPECTED_EXECUTION', {
@@ -106,7 +124,7 @@ console.log('isolation verified')
   }
 })
 
-test('bwrap PID 1 relays HTTP and SOCKS through the local policy proxy', async () => {
+void test('bwrap PID 1 relays HTTP and SOCKS through the local policy proxy', async () => {
   assert.ok(helper, 'Set SRT_TEST_APPLY_SECCOMP to the freshly built helper')
   const scratch = mkdtempSync(join(tmpdir(), 'srt-pid1-proxy-'))
   const settings = join(scratch, 'settings.json')
@@ -114,6 +132,7 @@ test('bwrap PID 1 relays HTTP and SOCKS through the local policy proxy', async (
   const denied = join(scratch, 'read-only')
   const upload = join(scratch, 'upload')
   const payload = 'local-only\n'.repeat(12000)
+  const burstPaths = Array.from({ length: 12 }, (_, i) => `/burst/${i}`)
   const requests = []
   const uploads = []
   const upstream = createServer(async (request, response) => {
@@ -159,9 +178,23 @@ test('bwrap PID 1 relays HTTP and SOCKS through the local policy proxy', async (
       `
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { openSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from 'node:fs'
+import { openSync, readFileSync, readdirSync, readlinkSync, statSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
+
+assert.equal(process.env.SANDBOX_RUNTIME, '1')
+assert.equal(tmpdir(), ${JSON.stringify(scratch)})
+const bridgeDir = '/dev/.srt-proxy'
+const bridgeMount = readFileSync('/proc/self/mountinfo', 'utf8')
+  .split('\\n')
+  .map(line => line.split(' '))
+  .find(fields => fields[4] === bridgeDir)
+assert.ok(bridgeMount?.[5].split(',').includes('ro'))
+const bridgeEntries = readdirSync(bridgeDir)
+assert.ok(bridgeEntries.length > 0)
+assert.ok(bridgeEntries.every(name => statSync(join(bridgeDir, name)).isSocket()))
 
 const run = promisify(execFile)
 const curl = (proxy, host, path, extra = []) => run('/usr/bin/curl', [
@@ -177,6 +210,9 @@ const [httpResult, socksResult] = await Promise.all([
 ])
 assert.equal(httpResult.stdout, 'local-only\\n'.repeat(12000))
 assert.equal(socksResult.stdout, httpResult.stdout)
+const burst = await Promise.all(${JSON.stringify(burstPaths)}.map((path, i) =>
+  curl(i % 2 === 0 ? http : socks, '127.0.0.1', path)))
+assert.ok(burst.every(result => result.stdout === httpResult.stdout))
 const posted = await curl(http, '127.0.0.1', '/upload',
   ['--data-binary', ${JSON.stringify('@' + upload)}])
 assert.equal(posted.stdout, httpResult.stdout)
@@ -214,10 +250,16 @@ console.log('HTTP and SOCKS policy and isolation verified')
         '-c',
         `exec "${process.execPath}" "${script}"`,
       ],
-      { timeout: 20000 },
+      {
+        env: { ...process.env, TMPDIR: scratch, CLAUDE_CODE_TMPDIR: scratch },
+        timeout: 20000,
+      },
     )
     assert.match(stdout, /HTTP and SOCKS policy and isolation verified/)
-    assert.deepEqual(requests.sort(), ['/http', '/socks', '/upload'])
+    assert.deepEqual(
+      requests.sort(),
+      ['/http', '/socks', '/upload', ...burstPaths].sort(),
+    )
     assert.deepEqual(uploads, [payload])
     assert.equal(readFileSync(denied, 'utf8'), 'original')
   } finally {

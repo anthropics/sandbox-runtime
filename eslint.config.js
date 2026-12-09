@@ -22,6 +22,7 @@ export default [
           allowDefaultProject: [
             'eslint.config.js',
             'test/fixtures/tunnel-ends.mjs',
+            'test/sandbox/bwrap-pid1.integration.mjs',
             'test/utils/which-node-test.mjs',
             'vendor/build-common.ts',
             'vendor/seccomp/build.ts',

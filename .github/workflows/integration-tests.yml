@@ -474,6 +474,15 @@ jobs:
         if: matrix.os == 'linux'
         run: PATH="$RUNNER_TEMP/bwrap-0.12/bin:$PATH" npm test
 
+      - name: Test seccomp PID 1 mode (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          # Exercise the relay with a limit below the size of its connection table.
+          ulimit -Sn 128
+          PATH="$RUNNER_TEMP/bwrap-0.12/bin:$PATH" \
+            SRT_TEST_APPLY_SECCOMP="$PWD/vendor/seccomp/$(node -p 'process.arch')/apply-seccomp" \
+            node --test test/sandbox/bwrap-pid1.integration.mjs
+
       # RHEL 8 and 9 ship bubblewrap 0.4.0 and 0.4.1, the oldest versions in
       # current distribution use, and both refuse to start on a plan that
       # masks again a file a read deny has masked: before 0.5.0 a file bind's

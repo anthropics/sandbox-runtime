@@ -1097,9 +1097,10 @@ npm run format
 
 Set `seccomp.bwrapPid1: true` on hosts that permit bubblewrap's namespaces
 but forbid nested mount and PID namespaces after bubblewrap starts the
-workload. Use a standalone `apply-seccomp` built from this tree. Bubblewrap
+workload. This mode requires a non-setuid installation of bubblewrap 0.8.0
+or later and a standalone `apply-seccomp` built from this tree. Bubblewrap
 creates the private mount, PID and network namespaces and mounts a fresh
-`/proc`. The helper acts as a non-dumpable PID 1; its workload child keeps
+`/proc`. The helper acts as a non-dumpable PID 1 and its workload child keeps
 both existing seccomp filters. Bubblewrap also disables further user
 namespace creation.
 
@@ -1114,10 +1115,10 @@ The mode rejects an incomplete proxy configuration, violation observation,
 multicall seccomp helpers, and settings that relax the required isolation.
 It does not change the default mode.
 
-To verify this mode on a Linux host after building the CLI and helper:
+You can run both integration tests on Linux after building the CLI and helper.
 
 ```bash
-SRT_TEST_APPLY_SECCOMP="$PWD/vendor/seccomp/x64/apply-seccomp" \
+SRT_TEST_APPLY_SECCOMP="$PWD/vendor/seccomp/$(node -p 'process.arch')/apply-seccomp" \
   node --test test/sandbox/bwrap-pid1.integration.mjs
 ```
 
