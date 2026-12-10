@@ -68,17 +68,23 @@ export function loadConfig(filePath: string): LoadConfigResult {
   let parsed: unknown
   try {
     parsed = JSON.parse(content)
-  } catch (error) {
+  } catch {
     return {
       kind: 'invalid',
-      reason: `${filePath} is not valid JSON: ${(error as Error).message}`,
+      reason: `${filePath} is not valid JSON.`,
     }
   }
 
   const result = SandboxRuntimeConfigSchema.safeParse(parsed)
   if (!result.success) {
     const issues = result.error.issues
-      .map(issue => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+      .map(issue => {
+        const message =
+          issue.code === 'invalid_enum_value'
+            ? `Invalid enum value. Expected ${issue.options.map(v => `'${String(v)}'`).join(' | ')}`
+            : issue.message
+        return `${issue.path.join('.') || '(root)'}: ${message}`
+      })
       .join('; ')
     return {
       kind: 'invalid',
