@@ -1,14 +1,25 @@
 import { describe, it, expect, spyOn } from 'bun:test'
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   generateProxyEnvVars,
   CA_TRUST_VARS,
 } from '../../src/sandbox/sandbox-utils.js'
 import * as platform from '../../src/utils/platform.js'
+import { quote } from '../../src/utils/shell-quote.js'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
+import { bwrapCanNamespaceNetwork } from '../helpers/bwrap-namespace.js'
 import { spawnAsync } from '../helpers/spawn.js'
 import { isLinux, isWindows } from '../helpers/platform.js'
 
@@ -165,6 +176,101 @@ describe('generateProxyEnvVars', () => {
           if (proxy) {
             await new Promise<void>(r => proxy!.close(() => r()))
           }
+        }
+      },
+    )
+  })
+
+  describe('GIT_CONFIG_PARAMETERS', () => {
+    const noGitSandbox = isWindows
+      ? ' [SKIPPED: Windows]'
+      : !Bun.which('git')
+        ? ' [SKIPPED: no git]'
+        : isLinux && !(bwrapCanNamespaceNetwork() && Bun.which('socat'))
+          ? ' [SKIPPED: no network namespaces or socat]'
+          : ''
+
+    it('with a token: Basic pre-sent, and no credential helper for the proxy URL', () => {
+      expect(
+        generateProxyEnvVars(3128, 1080, undefined, 'tok').filter(v =>
+          v.startsWith('GIT_CONFIG_PARAMETERS='),
+        ),
+      ).toEqual([
+        `GIT_CONFIG_PARAMETERS='http.proxyAuthMethod=basic' 'credential.http://localhost:3128.helper='`,
+      ])
+    })
+
+    it.skipIf(noGitSandbox !== '')(
+      `git through the proxy keeps its credential helpers for the remote and runs none for the proxy${noGitSandbox}`,
+      async () => {
+        // After every successful request git approves the proxy credential,
+        // which runs each configured helper's `store` on it. A Keychain
+        // helper the sandbox denies prints `fatal: failed to store` each
+        // time; a helper that can write keeps the session's token.
+        let remote: Server | undefined
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), 'srt-git-cred-')))
+        const log = join(dir, 'helper.log')
+        try {
+          const remoteAuth = `Basic ${Buffer.from('u:p').toString('base64')}`
+          remote = createServer((req, res) => {
+            if (req.headers.authorization !== remoteAuth) {
+              res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="r"' })
+            } else {
+              res.writeHead(200, { 'Content-Type': 'text/plain' })
+            }
+            res.end()
+          })
+          const port = await new Promise<number>((resolve, reject) => {
+            remote!.on('error', reject)
+            remote!.listen(0, '127.0.0.1', () =>
+              resolve((remote!.address() as AddressInfo).port),
+            )
+          })
+          writeFileSync(
+            join(dir, 'helper'),
+            `#!/bin/sh\necho "$1 $(sed -n 's/^host=//p')" >> ${quote([log])}\n` +
+              `[ "$1" = get ] && printf 'username=u\\npassword=p\\n'\nexit 0\n`,
+            { mode: 0o755 },
+          )
+          writeFileSync(
+            join(dir, 'gitconfig'),
+            `[credential]\n\thelper = ${join(dir, 'helper')}\n`,
+          )
+
+          await SandboxManager.initialize({
+            network: {
+              allowedDomains: [`127.0.0.1:${port}`],
+              deniedDomains: [],
+            },
+            filesystem: { denyRead: [], allowWrite: [dir], denyWrite: [] },
+          })
+
+          // NO_PROXY is cleared so the loopback remote is reached through
+          // the proxy, the only way out of the sandbox's network.
+          const wrapped = await SandboxManager.wrapWithSandbox(
+            `NO_PROXY= no_proxy= GIT_CONFIG_NOSYSTEM=1 ` +
+              `GIT_CONFIG_GLOBAL=${quote([join(dir, 'gitconfig')])} ` +
+              `git ls-remote http://127.0.0.1:${port}/repo.git`,
+          )
+          // Run outside any repository, so no repository's own config adds
+          // helpers.
+          const result = await spawnAsync(wrapped, {
+            shell: true,
+            encoding: 'utf8',
+            timeout: 20000,
+            cwd: dir,
+          })
+
+          expect(result.status).toBe(0)
+          expect(readFileSync(log, 'utf8')).toBe(
+            `get 127.0.0.1:${port}\nstore 127.0.0.1:${port}\n`,
+          )
+        } finally {
+          await SandboxManager.reset()
+          if (remote) {
+            await new Promise<void>(r => remote!.close(() => r()))
+          }
+          rmSync(dir, { recursive: true, force: true })
         }
       },
     )
