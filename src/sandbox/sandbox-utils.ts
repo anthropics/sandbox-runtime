@@ -847,7 +847,14 @@ export function generateProxyEnvVars(
       // Pre-send Basic so git never gets a 407 and never invokes a
       // credential helper for the proxy URL (Windows GCM intercepts the
       // challenge and the URL-embedded password doesn't survive it).
-      envVars.push(`GIT_CONFIG_PARAMETERS='http.proxyAuthMethod=basic'`)
+      // git still approves the proxy credential after every successful
+      // request, running each configured helper's `store` on it; an empty
+      // helper for the proxy URL clears that list for this URL only. A
+      // helper given later with `git -c` is added back after it.
+      envVars.push(
+        `GIT_CONFIG_PARAMETERS='http.proxyAuthMethod=basic' ` +
+          `'credential.http://localhost:${httpProxyPort}.helper='`,
+      )
     }
   }
 
