@@ -189,10 +189,10 @@ const extractPatternSchema = z.string().superRefine((val, ctx) => {
   let re: RegExp
   try {
     re = new RegExp(val)
-  } catch (err) {
+  } catch {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: `extract is not a valid regular expression: ${(err as Error).message}`,
+      message: 'extract is not a valid regular expression.',
     })
     return
   }
