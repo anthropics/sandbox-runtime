@@ -1107,13 +1107,16 @@ namespace creation.
 With a nonempty `network.allowedDomains` list, PID 1 relays the sandbox's
 loopback HTTP and SOCKS streams to the existing host policy proxy. The
 workload does not inherit the relay descriptors and no separate unfiltered
-relay process shares its PID namespace. The two relays share a limit of 64
-active connections. An empty allowlist blocks all network access for the
-lifetime of the command.
+relay process shares its PID namespace. The two relays share a table of 64
+active connections (fewer under a low `RLIMIT_NOFILE`). When it is full, the
+connection idle longest, if idle for at least five seconds, is closed to admit
+a new client; otherwise new clients wait. An empty allowlist blocks all network
+access for the lifetime of the command.
 
-The mode rejects an incomplete proxy configuration, violation observation,
-multicall seccomp helpers, and settings that relax the required isolation.
-It does not change the default mode.
+The mode requires `network.allowedDomains` to be set (an empty list is
+allowed) and rejects an incomplete proxy configuration, violation observation,
+multicall seccomp helpers, and settings that relax the required isolation. It
+does not change the default mode.
 
 You can run both integration tests on Linux after building the CLI and helper.
 

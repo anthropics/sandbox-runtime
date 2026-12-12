@@ -3581,10 +3581,15 @@ export async function wrapCommandWithSandboxLinux(
   const hasGitConfig = (gitSafeDirectories?.length ?? 0) > 0
 
   const bwrapPid1 = seccompConfig?.bwrapPid1 === true
+  if (bwrapPid1 && !needsNetworkRestriction) {
+    throw new Error(
+      'seccomp.bwrapPid1 requires network.allowedDomains to be set; ' +
+        'an empty list blocks all network access',
+    )
+  }
   if (
     bwrapPid1 &&
-    (!needsNetworkRestriction ||
-      Boolean(httpSocketPath) !== Boolean(socksSocketPath) ||
+    (Boolean(httpSocketPath) !== Boolean(socksSocketPath) ||
       observeSocketPath ||
       allowAllUnixSockets ||
       allowNestedUserNamespaces ||
@@ -3899,7 +3904,14 @@ export async function wrapCommandWithSandboxLinux(
     if (bwrapPid1) {
       // The helper is PID 1; bwrap prepares /proc and the mount namespace.
       // Keep user namespace creation blocked by bwrap as well as seccomp.
-      bwrapArgs.push('--as-pid-1', '--disable-userns')
+      // The helper refuses to start when SRT_OBSERVE_SOCK is set, so a value
+      // inherited from the caller must not reach it.
+      bwrapArgs.push(
+        '--unsetenv',
+        'SRT_OBSERVE_SOCK',
+        '--as-pid-1',
+        '--disable-userns',
+      )
     }
 
     // With no helper to refuse user namespaces, bubblewrap is asked to. Never
