@@ -741,10 +741,15 @@ int main(int argc, char *argv[]) {
         /* Bubblewrap created the workload-only PID and mount namespaces
          * before exec. Refuse a host /proc or a caller outside PID 1. */
         char proc_self[2];
+        if (getenv("SRT_OBSERVE_SOCK") != NULL) {
+            fputs("apply-seccomp: --bwrap-pid1 does not support violation "
+                  "observation, but SRT_OBSERVE_SOCK is set in the environment\n",
+                  stderr);
+            return 1;
+        }
         if (getpid() != 1
             || readlink("/proc/self", proc_self, sizeof(proc_self)) != 1
-            || proc_self[0] != '1' || allow_nested_userns
-            || getenv("SRT_OBSERVE_SOCK") != NULL) {
+            || proc_self[0] != '1' || allow_nested_userns) {
             fputs("apply-seccomp: --bwrap-pid1 requires isolated /proc "
                   "and no observation or nested user namespaces\n", stderr);
             return 1;

@@ -228,7 +228,7 @@ assert.deepEqual(readdirSync('/proc').filter(name => /^\\d+$/.test(name)).map(Nu
   [1, process.pid])
 assert.equal(readFileSync('/proc/1/comm', 'utf8').trim(), 'apply-seccomp')
 assert.throws(() => openSync('/proc/1/mem', 'r'), { code: 'EACCES' })
-assert.throws(() => readdirSync('/proc/1/fd'), { code: 'EACCES' })
+assert.throws(() => readlinkSync('/proc/1/fd/0'), { code: 'EACCES' })
 assert.throws(() => writeFileSync(${JSON.stringify(denied)}, 'changed'), { code: 'EROFS' })
 assert.match(readFileSync('/proc/self/status', 'utf8'), /^NoNewPrivs:\\s+1$/m)
 assert.match(readFileSync('/proc/self/status', 'utf8'), /^Seccomp:\\s+2$/m)
@@ -238,6 +238,15 @@ const socketError = await new Promise((resolve, reject) => {
   socket.once('connect', () => reject(new Error('unexpected Unix connection')))
 })
 assert.equal(socketError.code, 'EPERM')
+const idle = Array.from({ length: 80 }, () => {
+  const held = createConnection(3128, '127.0.0.1')
+  held.on('error', () => {})
+  return held
+})
+await new Promise(resolve => setTimeout(resolve, 500))
+const evicted = await curl(http, '127.0.0.1', '/after-idle', ['--max-time', '20'])
+assert.equal(evicted.stdout, httpResult.stdout)
+for (const held of idle) held.destroy()
 console.log('HTTP and SOCKS policy and isolation verified')
 `,
     )
@@ -252,13 +261,13 @@ console.log('HTTP and SOCKS policy and isolation verified')
       ],
       {
         env: { ...process.env, TMPDIR: scratch, CLAUDE_CODE_TMPDIR: scratch },
-        timeout: 20000,
+        timeout: 40000,
       },
     )
     assert.match(stdout, /HTTP and SOCKS policy and isolation verified/)
     assert.deepEqual(
       requests.sort(),
-      ['/http', '/socks', '/upload', ...burstPaths].sort(),
+      ['/after-idle', '/http', '/socks', '/upload', ...burstPaths].sort(),
     )
     assert.deepEqual(uploads, [payload])
     assert.equal(readFileSync(denied, 'utf8'), 'original')
