@@ -31,6 +31,14 @@ export const DANGEROUS_FILES = [
 ] as const
 
 /**
+ * The dangerous files to deny writes to. `.gitmodules` is left out when the
+ * caller allows it (`filesystem.allowGitmodules`).
+ */
+export function getDangerousFiles(allowGitmodules = false): string[] {
+  return DANGEROUS_FILES.filter(f => !(allowGitmodules && f === '.gitmodules'))
+}
+
+/**
  * Dangerous directories that should be protected from writes.
  * These directories contain sensitive configuration or executable files.
  */

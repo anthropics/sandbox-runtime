@@ -1381,7 +1381,10 @@ async function initializeSteps(
           // them, so the monitor must not judge by them either.
           ...(config.filesystem.disabled
             ? []
-            : linuxGetCwdMandatoryDenyPaths(getAllowGitConfig())),
+            : linuxGetCwdMandatoryDenyPaths(
+                getAllowGitConfig(),
+                getAllowGitmodules(),
+              )),
         ],
         ignoreViolations: config.ignoreViolations,
         resolveCommandText,
@@ -2556,6 +2559,10 @@ function getAllowGitConfig(): boolean {
   return config?.filesystem?.allowGitConfig ?? false
 }
 
+function getAllowGitmodules(): boolean {
+  return config?.filesystem?.allowGitmodules ?? false
+}
+
 /**
  * Union of session-level and per-call `git.safeDirectories`. Marks
  * paths as `safe.directory` (dubious-ownership bypass) WITHOUT
@@ -3008,6 +3015,7 @@ async function wrapWithSandboxOnce(
         ignoreViolations: getIgnoreViolations(),
         allowPty,
         allowGitConfig: getAllowGitConfig(),
+        allowGitmodules: getAllowGitmodules(),
         gitSafeDirectories,
         enableWeakerNetworkIsolation: getEnableWeakerNetworkIsolation(),
         allowAppleEvents: getAllowAppleEvents(),
@@ -3048,6 +3056,7 @@ async function wrapWithSandboxOnce(
         ripgrepConfig: getRipgrepConfig(),
         mandatoryDenySearchDepth: getMandatoryDenySearchDepth(),
         allowGitConfig: getAllowGitConfig(),
+        allowGitmodules: getAllowGitmodules(),
         gitSafeDirectories,
         seccompConfig: getSeccompConfig(),
         bwrapPath: config?.bwrapPath,

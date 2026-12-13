@@ -535,6 +535,7 @@ Uses two different patterns:
 
 - `filesystem.allowWrite` - Array of paths to allow write access. Empty array = no write access.
 - `filesystem.denyWrite` - Array of paths to deny write access within allowed paths (takes precedence over allowWrite)
+- `filesystem.allowGitmodules` - Allow writes to `.gitmodules` files (boolean, default: false). See [Mandatory Deny Paths](#mandatory-deny-paths-auto-protected-files)
 
 A few paths are writable without being listed: the child's stdio and `/tmp/claude`, and as a convenience `~/.npm/_logs` and `~/.claude/debug`. Those two home directories are dropped when a `denyRead` entry covers them (and kept when an `allowRead` entry beneath that deny re-opens them), so list them in `allowWrite` if you want them writable under a home read-deny.
 
@@ -1208,6 +1209,8 @@ Certain sensitive files and directories are **always blocked from writes**, even
 - IDE directories: `.vscode/`, `.idea/`
 - Claude config directories: `.claude/commands/`, `.claude/agents/`
 - Git hooks and config: `.git/hooks/`, `.git/config`. Where the working directory is a worktree or a submodule, its `.git` is a file: on Linux that file is blocked, so it can be read but not changed, moved or removed.
+
+`.gitmodules` is writable when `filesystem.allowGitmodules` is `true`. Git writes the file when it checks out a repository that has submodules, and `git submodule add` writes it too. Without the option, on macOS a sandboxed `git clone` of such a repository fails at checkout, and so does `git submodule update --recursive` for a submodule that has submodules of its own. Set it only where nothing outside the sandbox runs git on what the command wrote: a `.gitmodules` names the URLs that `git submodule update` fetches from.
 
 These paths are blocked automatically - you don't need to add them to `denyWrite`. For example, even with `allowWrite: ["."]`, writing to `.bashrc` or `.git/hooks/pre-commit` will fail:
 

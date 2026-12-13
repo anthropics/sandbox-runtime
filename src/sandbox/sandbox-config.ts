@@ -988,6 +988,12 @@ export const FilesystemConfigSchema = z.object({
     .describe(
       'Allow writes to .git/config files (default: false). Enables git remote URL updates while keeping .git/hooks protected.',
     ),
+  allowGitmodules: z
+    .boolean()
+    .optional()
+    .describe(
+      'Allow writes to .gitmodules files (default: false). Enables cloning and checking out repositories that have submodules, and adding or removing a submodule.',
+    ),
 })
 
 /**

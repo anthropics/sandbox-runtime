@@ -697,6 +697,124 @@ describe.if(isSupportedPlatform)(
       })
     })
 
+    describe('allowGitmodules option', () => {
+      async function runSandboxedWriteWithGitmodules(
+        filePath: string,
+        content: string,
+        allowGitmodules: boolean,
+      ): Promise<{ success: boolean; stderr: string }> {
+        const platform = getPlatform()
+        const command = `echo '${content}' > '${filePath}'`
+
+        const writeConfig = {
+          allowOnly: ['.'],
+          denyWithinAllow: [],
+        }
+
+        let wrappedCommand: string
+        if (platform === 'macos') {
+          wrappedCommand = wrapCommandWithSandboxMacOS({
+            command,
+            needsNetworkRestriction: false,
+            readConfig: undefined,
+            writeConfig,
+            allowGitmodules,
+          })
+        } else {
+          wrappedCommand = await wrapCommandWithSandboxLinux({
+            command,
+            needsNetworkRestriction: false,
+            readConfig: undefined,
+            writeConfig,
+            allowGitmodules,
+          })
+        }
+
+        const result = spawnSync(wrappedCommand, {
+          shell: true,
+          encoding: 'utf8',
+          timeout: 10000,
+        })
+
+        return {
+          success: result.status === 0,
+          stderr: result.stderr || '',
+        }
+      }
+
+      beforeAll(() => {
+        mkdirSync(join(TEST_DIR, 'gitmodules-nested'), { recursive: true })
+        writeFileSync(
+          join(TEST_DIR, 'gitmodules-nested', '.gitmodules'),
+          ORIGINAL_CONTENT,
+        )
+        mkdirSync(join(TEST_DIR, 'gitmodules-new'), { recursive: true })
+      })
+
+      it('blocks writes to .gitmodules when allowGitmodules is false (default)', async () => {
+        for (const file of ['.gitmodules', 'gitmodules-nested/.gitmodules']) {
+          writeFileSync(file, ORIGINAL_CONTENT)
+
+          const result = await runSandboxedWriteWithGitmodules(
+            file,
+            MODIFIED_CONTENT,
+            false,
+          )
+
+          expect(result.success).toBe(false)
+          expect(readFileSync(file, 'utf8')).toBe(ORIGINAL_CONTENT)
+        }
+      })
+
+      it('allows writes to .gitmodules when allowGitmodules is true', async () => {
+        for (const file of ['.gitmodules', 'gitmodules-nested/.gitmodules']) {
+          writeFileSync(file, ORIGINAL_CONTENT)
+
+          const result = await runSandboxedWriteWithGitmodules(
+            file,
+            MODIFIED_CONTENT,
+            true,
+          )
+
+          expect(result.success).toBe(true)
+          expect(readFileSync(file, 'utf8').trim()).toBe(MODIFIED_CONTENT)
+        }
+      })
+
+      it('allows creating a .gitmodules in a subdirectory when allowGitmodules is true', async () => {
+        const file = 'gitmodules-new/.gitmodules'
+        rmSync(file, { force: true })
+
+        const result = await runSandboxedWriteWithGitmodules(
+          file,
+          MODIFIED_CONTENT,
+          true,
+        )
+
+        expect(result.success).toBe(true)
+        expect(readFileSync(file, 'utf8').trim()).toBe(MODIFIED_CONTENT)
+      })
+
+      it('still blocks writes to the other dangerous files when allowGitmodules is true', async () => {
+        for (const file of [
+          '.gitconfig',
+          '.git/config',
+          '.git/hooks/pre-commit',
+        ]) {
+          writeFileSync(file, ORIGINAL_CONTENT)
+
+          const result = await runSandboxedWriteWithGitmodules(
+            file,
+            MODIFIED_CONTENT,
+            true,
+          )
+
+          expect(result.success).toBe(false)
+          expect(readFileSync(file, 'utf8')).toBe(ORIGINAL_CONTENT)
+        }
+      })
+    })
+
     describe.if(isLinux)(
       'Non-existent deny path protection and cleanup (Linux only)',
       () => {
@@ -1627,5 +1745,25 @@ describe('macGetMandatoryDenyEntries - Unit Tests', () => {
       p => p.includes('.git/config') || p.endsWith('.git/config'),
     )
     expect(hasGitConfigPattern).toBe(true)
+  })
+
+  it('includes .gitmodules in deny patterns unless allowGitmodules is true', () => {
+    const names = (allowGitmodules?: boolean): string[] =>
+      macGetMandatoryDenyEntries(false, allowGitmodules).map(e => e.path)
+
+    expect(names().some(p => p.endsWith('.gitmodules'))).toBe(true)
+    expect(names(false).some(p => p.endsWith('.gitmodules'))).toBe(true)
+    expect(names(true).some(p => p.endsWith('.gitmodules'))).toBe(false)
+  })
+
+  it('keeps every other dangerous file denied when allowGitmodules is true', () => {
+    const patterns = macGetMandatoryDenyEntries(false, true).map(e => e.path)
+
+    for (const name of DANGEROUS_FILES) {
+      if (name === '.gitmodules') continue
+      expect(patterns.some(p => p.endsWith(name))).toBe(true)
+    }
+    expect(patterns.some(p => p.includes('.git/hooks'))).toBe(true)
+    expect(patterns.some(p => p.endsWith('.git/config'))).toBe(true)
   })
 })
