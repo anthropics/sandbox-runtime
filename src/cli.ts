@@ -566,7 +566,7 @@ async function main(): Promise<void> {
 
           // Determine command string based on mode
           let command: string
-          if (options.c) {
+          if (options.c !== undefined) {
             // -c mode: use command string directly, no escaping
             command = options.c
             logForDebugging(`Command string mode (-c): ${command}`)

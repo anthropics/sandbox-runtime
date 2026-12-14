@@ -37,6 +37,8 @@ function runCli(
   // whenever the suite runs under `npm test`. The CLI under test is a `srt`
   // binary a user installed, which has no such variable.
   delete env.npm_package_version
+  // An empty bash -c inherits the exit status of the last BASH_ENV command.
+  delete env.BASH_ENV
   const result = spawnSync('bun', ['run', getCliPath(), ...args], {
     encoding: 'utf-8',
     input: options?.input,
@@ -62,6 +64,18 @@ describe('CLI', () => {
   })
 
   describe('-c flag (command string mode)', () => {
+    test('treats an empty command string as a no-op', () => {
+      const result = runCli(['-c', ''])
+      expect(result.status).toBe(0)
+      expect(result.stdout).toBe('')
+    })
+
+    test('does not run positional arguments when the -c string is empty', () => {
+      const result = runCli(['-c', '', 'echo', 'unexpected'])
+      expect(result.stdout).toBe('')
+      expect(result.status).toBe(0)
+    })
+
     test('executes simple command with -c flag', () => {
       const result = runCli(['-c', 'echo hello'])
       expect(result.stdout.trim()).toBe('hello')
