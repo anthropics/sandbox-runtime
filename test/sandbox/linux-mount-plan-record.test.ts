@@ -409,6 +409,66 @@ describe.if(isLinux)('Linux sandbox — mount-plan record and ordering', () => {
     },
   )
 
+  describe.each<[string, (denied: string) => string]>([
+    ['an absolute target', denied => denied],
+    ['"."', () => '.'],
+    ['a ".." route', () => '../denied'],
+  ])('an allowRead symlink back to the denied directory by %s', (_, target) => {
+    async function wrap() {
+      const denied = join(
+        tempTree({ 'denied/key': 'SECRET', 'denied/open/a': 'VISIBLE' }),
+        'denied',
+      )
+      const link = join(denied, 'link')
+      symlinkSync(target(denied), link)
+      const wrapped = await wrapCommandWithSandboxLinux({
+        ...baseParams,
+        command: `echo ${BOOTED}; cat ${link}/key ${denied}/key ${denied}/open/a; mkdir -p ${link}/new && echo WROTE`,
+        readConfig: {
+          denyOnly: [denied],
+          allowWithinDeny: [link, join(denied, 'open')],
+        },
+        writeConfig: { allowOnly: [], denyWithinAllow: [] },
+      })
+      return { denied, link, wrapped }
+    }
+
+    it('is not restored', async () => {
+      const { denied, link, wrapped } = await wrap()
+      expect(countMounts(wrapped, '--tmpfs', denied)).toBe(1)
+      expect(countMounts(wrapped, '--ro-bind', denied, link)).toBe(0)
+    })
+
+    it.if(BWRAP_CAN_NAMESPACE)('serves nothing (live bwrap)', async () => {
+      const stdout = runBooted((await wrap()).wrapped)
+      expect(stdout).toContain('VISIBLE')
+      expect(stdout).not.toContain('SECRET')
+      expect(stdout).not.toContain('WROTE')
+    })
+  })
+
+  it.if(BWRAP_CAN_NAMESPACE).each(['allowRead', 'allowWrite'])(
+    'still restores an %s entry naming the denied directory itself (live bwrap)',
+    async list => {
+      const denied = join(tempTree({ 'denied/a': 'VISIBLE' }), 'denied')
+      const link = join(denied, 'link')
+      symlinkSync('.', link)
+      const wrapped = await wrapCommandWithSandboxLinux({
+        ...baseParams,
+        command: `echo ${BOOTED}; cat ${denied}/a`,
+        readConfig: {
+          denyOnly: [denied],
+          allowWithinDeny: list === 'allowRead' ? [link, denied] : [link],
+        },
+        writeConfig: {
+          allowOnly: list === 'allowWrite' ? [denied] : [],
+          denyWithinAllow: [],
+        },
+      })
+      expect(runBooted(wrapped)).toContain('VISIBLE')
+    },
+  )
+
   it('does not bind an allowRead symlink whose target lies outside the denied directory', async () => {
     const proj = tempTree({ 'd/keep': 'x', 'elsewhere/secret': 's' })
     const link = join(proj, 'd/link')

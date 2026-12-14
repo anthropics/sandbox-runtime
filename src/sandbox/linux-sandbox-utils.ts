@@ -2004,6 +2004,7 @@ function pushReadDenyDirMounts(
 ): { restoredWrites: RestoredMount[]; restoredReads: RestoredMount[] } {
   const { landing, allowedWritePaths, readAllowPaths } = unit
   args.push('--tmpfs', landing)
+  const ignoredLinks = new Set<string>()
 
   // How to bind allowed path `p` back, if it is a carve-out of this unit:
   // its name must live inside the denied directory, and so must what it
@@ -2051,6 +2052,15 @@ function pushReadDenyDirMounts(
         )
         return undefined
       }
+      // A link back to the denied directory would serve all of it.
+      if (source === landing) {
+        logForDebugging(
+          `[Sandbox Linux] Not restoring ${p} over denyRead tmpfs ${landing}: it resolves to the denied directory itself`,
+          { level: 'warn' },
+        )
+        ignoredLinks.add(dest)
+        return undefined
+      }
     }
     return { source, dest }
   }
@@ -2085,6 +2095,16 @@ function pushReadDenyDirMounts(
     logForDebugging(
       `[Sandbox Linux] Re-allowed read access within denied region: ${allowPath}`,
     )
+  }
+
+  // An ignored link is masked, not left out: a write to an absent name would
+  // succeed into the tmpfs and be lost.
+  const restored = [...restoredWrites, ...restoredReads]
+  for (const dest of ignoredLinks) {
+    // Inside a restored directory the link itself is there.
+    if (restored.some(r => isAtOrUnder(dest, r.dest))) continue
+    args.push('--ro-bind', '/dev/null', dest)
+    restoredReads.push({ source: '/dev/null', dest })
   }
   return { restoredWrites, restoredReads }
 }
