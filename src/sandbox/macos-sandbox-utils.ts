@@ -3,6 +3,7 @@ import { spawn } from 'child_process'
 import * as fs from 'fs'
 import * as path from 'path'
 import { logForDebugging } from '../utils/debug.js'
+import { realPathOf } from '../utils/real-path.js'
 import { whichSync } from '../utils/which.js'
 import { buildJavaToolOptions } from './java-proxy-agent.js'
 import {
@@ -298,6 +299,33 @@ function toPathEntry(pathPattern: string): PathEntry {
         glob: false,
         path: normalizePathForSandbox(pathPattern, { literal: true }),
       }
+}
+
+/** macOS judges a write by the real path: of what a link leads to, or of the link's own place, through any linked folder on the way. */
+function realSpellingsOf(literalPath: string): string[] {
+  const missing: string[] = []
+  let existing = literalPath
+  while (!fs.existsSync(existing) && path.dirname(existing) !== existing) {
+    missing.unshift(path.basename(existing))
+    existing = path.dirname(existing)
+  }
+  const spellings = [literalPath]
+  try {
+    const real = realPathOf(existing)
+    spellings.push(path.join(real, ...missing))
+    if (missing.length === 0) {
+      // The link itself, in its real folder, so that it can't be replaced.
+      spellings.push(
+        path.join(
+          realPathOf(path.dirname(literalPath)),
+          path.basename(literalPath),
+        ),
+      )
+    }
+  } catch {
+    // Taken as spelled.
+  }
+  return [...new Set(spellings)]
 }
 
 /**
@@ -1399,7 +1427,9 @@ function generateSandboxProfile({
   profile.push(
     ...generateWriteRules(writeConfig, logTag, allowGitConfig, writeRoots),
   )
-  const deniedWrites = denyWrite.map(toLiteralPathEntry)
+  const deniedWrites = denyWrite
+    .flatMap(realSpellingsOf)
+    .map(toLiteralPathEntry)
   profile.push(
     ...renderRule(
       'deny',

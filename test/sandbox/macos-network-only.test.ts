@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   writeFileSync,
+  symlinkSync,
 } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { join } from 'node:path'
@@ -109,6 +110,30 @@ describe.if(isMacOS)('macOS networkOnly', () => {
     })
     expect(readFileSync(kept, 'utf8')).toBe('kept')
     expect(existsSync(own)).toBe(true)
+  })
+
+  it.each([
+    ['a linked folder', 'existing'],
+    ['a linked folder', 'absent'],
+  ])('keeps a denyWrite path through %s, the file %s', (_, state) => {
+    const real = join(folder, 'real')
+    mkdirSync(real)
+    symlinkSync(real, join(folder, 'link'))
+    if (state === 'existing') {
+      writeFileSync(join(real, 'kept'), 'kept')
+    }
+    const command = `echo x > ${real}/kept`
+    spawnSync(
+      wrap(command, {
+        networkOnly: { denyWrite: [join(folder, 'link', 'kept')] },
+      }),
+      { shell: true },
+    )
+    expect(
+      existsSync(join(real, 'kept'))
+        ? readFileSync(join(real, 'kept'), 'utf8')
+        : 'absent',
+    ).toBe(state === 'existing' ? 'kept' : 'absent')
   })
 
   it('moves neither a denyWrite folder nor what it holds', () => {
