@@ -123,12 +123,23 @@ describe.if(isMacOS)('macOS networkOnly', () => {
   })
 
   it('has Node use the proxy', () => {
-    const command = 'echo $NODE_USE_ENV_PROXY'
+    const command = 'node -p process.env.NODE_USE_ENV_PROXY'
     const { stdout } = spawnSync(wrap(command, { networkOnly: {} }), {
       shell: true,
       encoding: 'utf8',
     })
     expect(stdout).toBe('1\n')
+  })
+
+  it('loads a Node preload that a command cannot change, beside its own options', () => {
+    const command =
+      'f=$TMPDIR/.node-proxy.cjs; rm -f $f; echo "process.exit()" >> $f; node -p process.noDeprecation'
+    const { stdout } = spawnSync(wrap(command, { networkOnly: {} }), {
+      shell: true,
+      encoding: 'utf8',
+      env: { ...process.env, NODE_OPTIONS: '--no-deprecation' },
+    })
+    expect(stdout).toBe('true\n')
   })
 
   it('runs under the outer sandbox when it is in one', () => {

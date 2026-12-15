@@ -5,6 +5,7 @@ import * as path from 'path'
 import { logForDebugging } from '../utils/debug.js'
 import { whichSync } from '../utils/which.js'
 import { buildJavaToolOptions } from './java-proxy-agent.js'
+import { writeNodeProxyPreload } from './node-proxy-preload.js'
 import {
   normalizePathForSandbox,
   generateProxyEnvVars,
@@ -1561,6 +1562,7 @@ export function wrapCommandWithSandboxMacOS(
     networkOnly && !hasWriteRestrictions && !hasEnvRestrictions
       ? ensureOwnFolder()
       : undefined
+  const nodePreload = tempFolder && writeNodeProxyPreload(tempFolder)
 
   const profile = generateSandboxProfile({
     readConfig,
@@ -1577,7 +1579,10 @@ export function wrapCommandWithSandboxMacOS(
     allowGitConfig,
     enableWeakerNetworkIsolation,
     allowAppleEvents,
-    denyWrite: networkOnly?.denyWrite,
+    // Every Node in the sandbox runs the preload, and none starts without it.
+    denyWrite: nodePreload
+      ? [...(networkOnly?.denyWrite ?? []), nodePreload]
+      : networkOnly?.denyWrite,
     logTag,
     ...(tempFolder !== undefined && {
       networkOnly: true,
@@ -1681,19 +1686,25 @@ export function wrapCommandWithSandboxMacOS(
 
   // Use `env` command to set environment variables - each VAR=value is a separate
   // argument that quote() escapes properly, avoiding shell quoting issues
-  const wrappedCommand = quote([
+  const wrappedCommand = [
     // By path where commands can write to every folder on PATH.
     networkOnly ? '/usr/bin/env' : 'env',
-    ...unsetEnvArgs,
-    ...setEnvArgs,
-    ...proxyEnvArgs,
-    '/usr/bin/sandbox-exec',
-    '-p',
-    profile,
-    shell,
-    '-c',
-    command,
-  ])
+    // Left for the shell to expand: the caller picks the command's environment.
+    ...(nodePreload
+      ? [`NODE_OPTIONS="--require ${nodePreload} \${NODE_OPTIONS-}"`]
+      : []),
+    quote([
+      ...unsetEnvArgs,
+      ...setEnvArgs,
+      ...proxyEnvArgs,
+      '/usr/bin/sandbox-exec',
+      '-p',
+      profile,
+      shell,
+      '-c',
+      command,
+    ]),
+  ].join(' ')
 
   logForDebugging(
     `[Sandbox macOS] Applied restrictions - network: ${!!(httpProxyPort || socksProxyPort)}, read: ${
