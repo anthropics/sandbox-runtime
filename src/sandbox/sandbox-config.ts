@@ -740,6 +740,12 @@ export const NetworkConfigSchema = z.object({
         'on localhost becomes reachable, including any local proxy or ' +
         'forwarder that would carry traffic off the machine.',
     ),
+  allowLocalPorts: z
+    .array(z.number().int().min(1).max(65535))
+    .optional()
+    .describe(
+      'macOS only: ports on localhost that sandboxed commands may connect to directly. Grants no binding or accepting. What listens there runs outside the sandbox.',
+    ),
   allowMachLookup: z
     .array(
       z.string().refine(
