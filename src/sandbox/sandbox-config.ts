@@ -969,6 +969,13 @@ export const FilesystemConfigSchema = z.object({
   denyRead: z
     .array(filesystemPathEntrySchema)
     .describe('Paths denied for reading'),
+  denyExecOnReadDeny: z
+    .boolean()
+    .optional()
+    .describe(
+      'On macOS, block execution and executable mappings of read-denied paths. ' +
+        'Follows allowRead exceptions and more specific denies. Off by default.',
+    ),
   allowRead: z
     .array(filesystemPathEntrySchema)
     .optional()

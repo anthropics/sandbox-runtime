@@ -24,6 +24,8 @@
  */
 export interface FsReadRestrictionConfig {
   denyOnly: string[]
+  /** macOS: apply the effective read denies to execution and executable mappings. */
+  denyExecOnReadDeny?: boolean
   allowWithinDeny?: string[]
   literalDenyOnly?: string[]
   literalAllowWithinDeny?: string[]

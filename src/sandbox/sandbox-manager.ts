@@ -2319,6 +2319,7 @@ function getFsReadConfig(): FsReadRestrictionConfig {
 
   return {
     ...denyPaths,
+    ...(config.filesystem.denyExecOnReadDeny && { denyExecOnReadDeny: true }),
     allowWithinDeny: allowPaths,
     unlistableDenyDirs: [...unlistableDenyDirs],
     ...literalReadLists(
@@ -2912,8 +2913,12 @@ async function wrapWithSandboxOnce(
     // long as it is suspended, which is until the scan below has ended.
     listings.clear()
     if (expandedDenyRead === REPLACED) return startOver()
+    const denyExecOnReadDeny =
+      customConfig?.filesystem?.denyExecOnReadDeny ??
+      config?.filesystem.denyExecOnReadDeny
     readConfig = {
       ...expandedDenyRead,
+      ...(denyExecOnReadDeny && { denyExecOnReadDeny }),
       allowWithinDeny: expandedAllowRead,
       ...(ownAllowWithinDeny.length > 0 && { ownAllowWithinDeny }),
       unlistableDenyDirs: [...unlistableDenyDirs],
