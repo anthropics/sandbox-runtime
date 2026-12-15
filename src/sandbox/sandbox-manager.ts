@@ -1102,7 +1102,7 @@ async function startMuxProxyServer(
     httpServer: httpProxyServer,
     handleSocksConnection: s => socksProxyServer!.handleConnection(s),
     httpBackendPortRange: portRange,
-    httpBackendOnTcp: config?.networkOnly !== undefined,
+    httpBackendOnTcp: allowsByDefault(),
   })
 
   const mux = muxProxyServer
@@ -1380,7 +1380,7 @@ async function initializeSteps(
           // filesystem.disabled reaches the wrapper as `writeConfig ===
           // undefined`, which skips every bind and the built-in denies with
           // them, so the monitor must not judge by them either.
-          ...(config.filesystem.disabled
+          ...(config.filesystem.disabled || monitoredWrites.allowByDefault
             ? []
             : linuxGetCwdMandatoryDenyPaths(getAllowGitConfig())),
         ],
@@ -1941,7 +1941,7 @@ function checkDependenciesCommon(ripgrepConfig?: RipgrepConfig):
   }
 
   // The library itself writable from inside the sandbox: see own-files.ts.
-  if (!config?.filesystem.disabled) {
+  if (!config?.filesystem.disabled && !opensWrites()) {
     try {
       const ownInstall = ownInstallWarning(writeRootsOf(getFsWriteConfig()))
       if (ownInstall !== undefined) warnings.push(ownInstall)
@@ -2328,6 +2328,30 @@ function getFsReadConfig(): FsReadRestrictionConfig {
   }
 }
 
+/** A config that the schema would refuse gets the full sandbox. */
+function allowsByDefault(): boolean {
+  return (
+    config?.default === 'allow' &&
+    config.network.default === 'deny' &&
+    getPlatform() === 'macos'
+  )
+}
+
+/** A per-call filesystem override opens writes only if it says so itself. */
+function opensWrites(
+  perCall?: Partial<SandboxRuntimeConfig['filesystem']>,
+): boolean {
+  const filesystem = perCall ?? config?.filesystem
+  const inherited = !perCall && allowsByDefault() ? 'allow' : 'deny'
+  return (
+    filesystem?.disabled !== false &&
+    (filesystem?.default ?? inherited) === 'allow' &&
+    getPlatform() !== 'windows'
+  )
+}
+
+const OPEN_WRITES = { allowOnly: ['/'], allowByDefault: true as const }
+
 function getFsWriteConfig(): FsWriteRestrictionConfig {
   if (!config) {
     return { allowOnly: getDefaultWritePaths(), denyWithinAllow: [] }
@@ -2356,6 +2380,7 @@ function getFsWriteConfig(): FsWriteRestrictionConfig {
       config.filesystem.allowWrite,
       config.filesystem.denyWrite,
     ),
+    ...(opensWrites() && OPEN_WRITES),
   }
 }
 
@@ -2847,9 +2872,10 @@ async function wrapWithSandboxOnce(
         customConfig?.filesystem?.allowWrite ?? config?.filesystem.allowWrite,
         customConfig?.filesystem?.denyWrite ?? config?.filesystem.denyWrite,
       ),
+      ...(opensWrites(customConfig?.filesystem) && OPEN_WRITES),
     }
     // For a caller that never reads checkDependencies(), the CLI among them.
-    if (!ownInstallLogged) {
+    if (!ownInstallLogged && !writeConfig.allowByDefault) {
       ownInstallLogged = true
       try {
         const ownInstall = ownInstallWarning(writeRootsOf(writeConfig))
@@ -3013,7 +3039,7 @@ async function wrapWithSandboxOnce(
         gitSafeDirectories,
         enableWeakerNetworkIsolation: getEnableWeakerNetworkIsolation(),
         allowAppleEvents: getAllowAppleEvents(),
-        networkOnly: config?.networkOnly,
+        allowByDefault: allowsByDefault(),
         binShell,
       })
 

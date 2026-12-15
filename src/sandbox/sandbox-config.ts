@@ -68,6 +68,9 @@ const addressRangeSchema = z
       'Invalid IP address or CIDR range. Use an IPv4/IPv6 literal or CIDR, e.g. "10.0.0.0/8", "192.168.1.10", "fc00::/7" (IPv6 unbracketed).',
   })
 
+/** What happens to whatever no list names. */
+const defaultSchema = z.enum(['deny', 'allow'])
+
 /**
  * Schema for filesystem paths
  */
@@ -675,6 +678,12 @@ export const CredentialsConfigSchema = z
  * Network configuration schema for validation
  */
 export const NetworkConfigSchema = z.object({
+  default: z
+    .literal('deny')
+    .optional()
+    .describe(
+      'Hosts that no list names are always denied. Must be spelled out beside a top-level default of "allow".',
+    ),
   allowedDomains: z
     .array(domainPortPatternSchema)
     .describe(
@@ -961,6 +970,13 @@ export const NetworkConfigSchema = z.object({
  * Filesystem configuration schema for validation
  */
 export const FilesystemConfigSchema = z.object({
+  default: defaultSchema
+    .optional()
+    .describe(
+      'Whether a path that no list names is writable. Falls back to the top-level default. ' +
+        'With "allow", denyRead and denyWrite apply, the built-in mandatory write protections ' +
+        'do NOT, and allowWrite is not needed. Reads are allowed either way. Not on Windows.',
+    ),
   disabled: z
     .boolean()
     .optional()
@@ -1031,7 +1047,6 @@ export const RipgrepConfigSchema = z.object({
 export const GitConfigSchema = z.object({
   safeDirectories: z
     .array(z.string())
-    .default([])
     .describe(
       'Directories git should treat as safe (`safe.directory`) even though ' +
         "they're owned by a different user inside the sandbox. Use for the " +
@@ -1194,6 +1209,13 @@ function addInertSlashedDenyGlobIssue(
  */
 export const SandboxRuntimeConfigSchema = z
   .object({
+    default: defaultSchema
+      .optional()
+      .describe(
+        'What happens to whatever no section names (default: "deny"). "allow" is macOS only and ' +
+          'needs network.default: "deny": only the network is restricted, and the apps and ' +
+          'services that could use it for a command.',
+      ),
     network: NetworkConfigSchema.describe('Network restrictions configuration'),
     filesystem: FilesystemConfigSchema.describe(
       'Filesystem restrictions configuration',
@@ -1237,13 +1259,6 @@ export const SandboxRuntimeConfigSchema = z
           'unsandboxed with no user prompt (launched apps are not subject to the sandbox filesystem or ' +
           'network restrictions), and can script running apps subject to TCC automation consent. ' +
           'Default: false.',
-      ),
-    networkOnly: z
-      .object({ denyWrite: z.array(z.string()).optional() })
-      .optional()
-      .describe(
-        'macOS only, with filesystem.disabled. Restrict only the network, and the apps and ' +
-          'services that could use it for a command.',
       ),
     ripgrep: RipgrepConfigSchema.optional().describe(
       'Custom ripgrep configuration (default: { command: "rg" })',
@@ -1297,6 +1312,18 @@ export const SandboxRuntimeConfigSchema = z
     ),
   })
   .superRefine((cfg, ctx) => {
+    const refuse = (path: string[], message: string): void =>
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path, message })
+    if (cfg.default === 'allow' && cfg.network.default !== 'deny') {
+      refuse(['default'], '"allow" needs network.default: "deny"')
+    }
+    if (cfg.default === 'allow' && getPlatform() !== 'macos') {
+      refuse(['default'], '"allow" is supported on macOS only')
+    }
+    if (cfg.filesystem.default === 'allow' && getPlatform() === 'windows') {
+      refuse(['filesystem', 'default'], '"allow" is not supported on Windows')
+    }
+
     // filesystem.disabled drops every filesystem rule, the credential file
     // denies included (getFsReadConfig, getFsWriteConfig and
     // computeWindowsFsAccessSet all short-circuit on it), so an inert deny

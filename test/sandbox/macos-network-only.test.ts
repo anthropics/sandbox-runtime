@@ -53,18 +53,25 @@ function wrap(command: string, params: Partial<MacOSSandboxParams>): string {
   })
 }
 
-describe('networkOnly with restrictions of its own', () => {
+const denyingWrites = (
+  denyWithinAllow: string[],
+): Partial<MacOSSandboxParams> => ({
+  allowByDefault: true,
+  writeConfig: { allowOnly: ['/'], denyWithinAllow, allowByDefault: true },
+})
+
+describe('allowByDefault with restrictions of its own', () => {
   it.each<Partial<MacOSSandboxParams>>([
     { writeConfig: { allowOnly: [], denyWithinAllow: [] } },
     { unsetEnvVars: ['TOKEN'] },
   ])('keeps the default profile under %p', params => {
-    const wrapped = wrap('true', { networkOnly: {}, ...params })
+    const wrapped = wrap('true', { allowByDefault: true, ...params })
     expect(wrapped).toContain('(deny default')
     expect(wrapped).not.toContain('(allow default)')
   })
 })
 
-describe.if(isMacOS)('macOS networkOnly', () => {
+describe.if(isMacOS)('macOS allowByDefault', () => {
   let folder: string
   let server: Server
   beforeEach(() => {
@@ -81,10 +88,11 @@ describe.if(isMacOS)('macOS networkOnly', () => {
   const onThisMac = ['ps', 'signal 0', 'terminal', 'own socket']
   it.each<[Partial<MacOSSandboxParams>, string[]]>([
     [{}, []],
-    [{ networkOnly: {} }, onThisMac],
+    [{ allowByDefault: true }, onThisMac],
+    [denyingWrites([]), onThisMac],
     [
       {
-        networkOnly: {},
+        allowByDefault: true,
         allowLocalBinding: true,
         allowUnixSockets: ['/private/tmp/'],
       },
@@ -105,7 +113,7 @@ describe.if(isMacOS)('macOS networkOnly', () => {
     const own = join(folder, 'own')
     writeFileSync(kept, 'kept')
     const command = `echo x > ${own}; cp ${own} ${kept}; mv -f ${own} ${kept}`
-    spawnSync(wrap(command, { networkOnly: { denyWrite: [kept] } }), {
+    spawnSync(wrap(command, { ...denyingWrites([kept]) }), {
       shell: true,
     })
     expect(readFileSync(kept, 'utf8')).toBe('kept')
@@ -125,7 +133,7 @@ describe.if(isMacOS)('macOS networkOnly', () => {
     const command = `echo x > ${real}/kept`
     spawnSync(
       wrap(command, {
-        networkOnly: { denyWrite: [join(folder, 'link', 'kept')] },
+        ...denyingWrites([join(folder, 'link', 'kept')]),
       }),
       { shell: true },
     )
@@ -140,7 +148,7 @@ describe.if(isMacOS)('macOS networkOnly', () => {
     symlinkSync(join(folder, 'target'), join(folder, 'link'))
     spawnSync(
       wrap(`echo x > ${folder}/target`, {
-        networkOnly: { denyWrite: [join(folder, 'link')] },
+        ...denyingWrites([join(folder, 'link')]),
       }),
       { shell: true },
     )
@@ -152,15 +160,42 @@ describe.if(isMacOS)('macOS networkOnly', () => {
     mkdirSync(pinned)
     writeFileSync(join(pinned, 'file'), '')
     const command = `mv ${pinned}/file ${folder}/file; mv ${pinned} ${folder}/moved`
-    spawnSync(wrap(command, { networkOnly: { denyWrite: [pinned] } }), {
+    spawnSync(wrap(command, { ...denyingWrites([pinned]) }), {
       shell: true,
     })
     expect(existsSync(join(pinned, 'file'))).toBe(true)
   })
 
+  it('keeps what a denyWrite pattern matches, and writes a shell startup file', () => {
+    const command = `cd ${folder}; echo x > a.pem; echo x > .bashrc`
+    spawnSync(wrap(command, denyingWrites([`${folder}/*.pem`])), {
+      shell: true,
+      cwd: folder,
+    })
+    expect(existsSync(join(folder, 'a.pem'))).toBe(false)
+    expect(existsSync(join(folder, '.bashrc'))).toBe(true)
+  })
+
+  it.each([
+    'cat kept',
+    'ln kept b; cat b',
+    'mv kept b; cat b',
+    'cp -c kept b; cat b',
+  ])('keeps a denyRead path from %p', command => {
+    writeFileSync(join(folder, 'kept'), 'secret')
+    const { stdout } = spawnSync(
+      wrap(`${command}; echo ran`, {
+        ...denyingWrites([]),
+        readConfig: { denyOnly: [join(folder, 'kept')] },
+      }),
+      { shell: true, encoding: 'utf8', cwd: folder },
+    )
+    expect(stdout).toBe('ran\n')
+  })
+
   it('has Node use the proxy', () => {
     const command = 'echo $NODE_USE_ENV_PROXY'
-    const { stdout } = spawnSync(wrap(command, { networkOnly: {} }), {
+    const { stdout } = spawnSync(wrap(command, { allowByDefault: true }), {
       shell: true,
       encoding: 'utf8',
     })
@@ -171,8 +206,8 @@ describe.if(isMacOS)('macOS networkOnly', () => {
     const before = process.env.SANDBOX_RUNTIME
     process.env.SANDBOX_RUNTIME = '1'
     try {
-      const inner = wrap('echo started', { networkOnly: {} })
-      const { stdout } = spawnSync(wrap(inner, { networkOnly: {} }), {
+      const inner = wrap('echo started', { allowByDefault: true })
+      const { stdout } = spawnSync(wrap(inner, { allowByDefault: true }), {
         shell: true,
         encoding: 'utf8',
       })

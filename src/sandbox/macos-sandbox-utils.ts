@@ -33,10 +33,7 @@ import type {
   FsReadRestrictionConfig,
   FsWriteRestrictionConfig,
 } from './sandbox-schemas.js'
-import type {
-  IgnoreViolationsConfig,
-  SandboxRuntimeConfig,
-} from './sandbox-config.js'
+import type { IgnoreViolationsConfig } from './sandbox-config.js'
 
 export interface MacOSSandboxParams {
   command: string
@@ -92,7 +89,7 @@ export interface MacOSSandboxParams {
   gitSafeDirectories?: readonly string[]
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
-  networkOnly?: SandboxRuntimeConfig['networkOnly']
+  allowByDefault?: boolean
   binShell?: string
 }
 
@@ -155,7 +152,7 @@ export type SandboxViolationCallback = (
 
 const sessionSuffix = `_${Math.random().toString(36).slice(2, 11)}_SBX`
 
-/** TMPDIR of commands under networkOnly, where they may have Unix sockets. */
+/** TMPDIR of commands under allowByDefault, where they may have Unix sockets. */
 let ownFolder: string | undefined
 
 /**
@@ -1023,9 +1020,20 @@ function generateWriteRules(
   const denyEntries = [
     ...(config.denyWithinAllow || []).map(toPathEntry),
     ...(config.literalDenyWithinAllow ?? []).map(toLiteralPathEntry),
-    ...macGetMandatoryDenyEntries(allowGitConfig),
+    ...(config.allowByDefault
+      ? []
+      : macGetMandatoryDenyEntries(allowGitConfig)),
   ]
   denyEntries.push(...alsoReadAs(config.denyWithinAllow, 'deny'))
+  // Every link leads somewhere writable.
+  if (config.allowByDefault) {
+    denyEntries.push(
+      ...denyEntries
+        .filter(entry => !entry.glob)
+        .flatMap(entry => realSpellingsOf(entry.path))
+        .map(toLiteralPathEntry),
+    )
+  }
 
   const { groups, rest: ungrouped } = groupLiteralDenyPaths(denyEntries)
   const groupFilters = groups.map(literalDenyGroupFilters)
@@ -1082,8 +1090,7 @@ function generateSandboxProfile({
   allowGitConfig = false,
   enableWeakerNetworkIsolation = false,
   allowAppleEvents = false,
-  networkOnly = false,
-  denyWrite = [],
+  allowByDefault = false,
   logTag,
 }: {
   readConfig: FsReadRestrictionConfig | undefined
@@ -1102,13 +1109,12 @@ function generateSandboxProfile({
   allowGitConfig?: boolean
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
-  networkOnly?: boolean
-  denyWrite?: string[]
+  allowByDefault?: boolean
   logTag: string
 }): string {
   const profile: string[] = [
     '(version 1)',
-    ...(networkOnly
+    ...(allowByDefault
       ? [
           '(allow default)',
           // A command could reach other hosts by any of these, some through
@@ -1125,7 +1131,7 @@ function generateSandboxProfile({
     '; Process permissions',
     '(allow process-exec)',
     '(allow process-fork)',
-    ...(networkOnly
+    ...(allowByDefault
       ? [
           // ps is setuid, and macOS does not run those in a sandbox.
           '(allow process-exec* (literal "/bin/ps") (with no-sandbox))',
@@ -1355,14 +1361,14 @@ function generateSandboxProfile({
         const normalizedPath = normalizePathForSandbox(socketPath)
         // For sockets alone: macOS refuses to link a file into a folder that
         // allows more for it, and commands link files into TMPDIR.
-        if (networkOnly) profile.push('(with-filter (vnode-type SOCKET)')
+        if (allowByDefault) profile.push('(with-filter (vnode-type SOCKET)')
         profile.push(
           `(allow network-bind (local unix-socket (subpath ${escapePath(normalizedPath)})))`,
         )
         profile.push(
           `(allow network-outbound (remote unix-socket (subpath ${escapePath(normalizedPath)})))`,
         )
-        if (networkOnly) profile.push(')')
+        if (allowByDefault) profile.push(')')
       }
     }
     // If both allowAllUnixSockets and allowUnixSockets are false/undefined/empty, Unix sockets are blocked by default
@@ -1418,18 +1424,6 @@ function generateSandboxProfile({
   profile.push(
     ...generateWriteRules(writeConfig, logTag, allowGitConfig, writeRoots),
   )
-  const deniedWrites = denyWrite
-    .flatMap(realSpellingsOf)
-    .map(toLiteralPathEntry)
-  profile.push(
-    ...renderRule(
-      'deny',
-      ['file-write*'],
-      new Set(deniedWrites.map(denyPathFilter)),
-      logTag,
-    ),
-    ...generateMoveBlockingRules(deniedWrites, logTag),
-  )
 
   // Read-denied paths inside write roots: the read section's unlink/create
   // re-allow for write roots (and the write section's file-write* allows)
@@ -1461,7 +1455,7 @@ function generateSandboxProfile({
     profile.push(')')
   }
 
-  if (networkOnly) {
+  if (allowByDefault) {
     profile.push(
       // The user's tmux runs what it is sent outside the sandbox. Its socket
       // must not be moved to where a command may connect.
@@ -1523,7 +1517,7 @@ export function wrapCommandWithSandboxMacOS(
     gitSafeDirectories,
     enableWeakerNetworkIsolation = false,
     allowAppleEvents = false,
-    networkOnly,
+    allowByDefault,
     binShell,
   } = params
 
@@ -1580,7 +1574,9 @@ export function wrapCommandWithSandboxMacOS(
 
   // With ps, a command could read what its own environment hides.
   const tempFolder =
-    networkOnly && !hasWriteRestrictions && !hasEnvRestrictions
+    allowByDefault &&
+    (!writeConfig || writeConfig.allowByDefault) &&
+    !hasEnvRestrictions
       ? ensureOwnFolder()
       : undefined
 
@@ -1600,10 +1596,9 @@ export function wrapCommandWithSandboxMacOS(
     allowGitConfig,
     enableWeakerNetworkIsolation,
     allowAppleEvents,
-    denyWrite: networkOnly?.denyWrite,
     logTag,
     ...(tempFolder !== undefined && {
-      networkOnly: true,
+      allowByDefault: true,
       allowUnixSockets: [...(allowUnixSockets ?? []), tempFolder],
       allowMachLookup: [
         ...(allowMachLookup ?? []),
@@ -1620,7 +1615,7 @@ export function wrapCommandWithSandboxMacOS(
     socksProxyPort,
     caCertPath,
     proxyAuthToken,
-    writeConfig === undefined,
+    writeConfig === undefined || writeConfig.allowByDefault,
     encodeSandboxedCommand(attributionCommand),
   )
   if (tempFolder !== undefined) {
@@ -1707,7 +1702,7 @@ export function wrapCommandWithSandboxMacOS(
   // argument that quote() escapes properly, avoiding shell quoting issues
   const wrappedCommand = quote([
     // By path where commands can write to every folder on PATH.
-    networkOnly ? '/usr/bin/env' : 'env',
+    allowByDefault ? '/usr/bin/env' : 'env',
     ...unsetEnvArgs,
     ...setEnvArgs,
     ...proxyEnvArgs,
