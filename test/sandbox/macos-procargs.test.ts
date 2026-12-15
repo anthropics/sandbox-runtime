@@ -94,9 +94,7 @@ describe.if(isMacOS)('macOS KERN_PROCARGS2', () => {
     const wrapped = wrap('true', { networkOnly: {} })
     expect(wrapped).not.toContain('(deny process-info*)')
     expect(wrapped).toContain('(allow default)')
-    expect(wrapped).toContain(
-      '(allow process-info* (target same-sandbox))',
-    )
+    expect(wrapped).toContain('(allow process-info* (target same-sandbox))')
   })
 
   it('refuses another process, including after joining its group', async () => {
