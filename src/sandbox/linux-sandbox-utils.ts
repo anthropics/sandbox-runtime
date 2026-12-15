@@ -187,7 +187,7 @@ const MAX_MISSING_NAMES_PASSED = 40
  * removes access, and the mask must land on the inode that writes through
  * the symlink actually reach.
  */
-function resolveSymlinkedDenyPath(
+export function resolveSymlinkedDenyPath(
   targetPath: string,
   alsoDenied?: string[],
 ): string | null {

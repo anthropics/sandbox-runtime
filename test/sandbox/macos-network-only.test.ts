@@ -136,6 +136,17 @@ describe.if(isMacOS)('macOS networkOnly', () => {
     ).toBe(state === 'existing' ? 'kept' : 'absent')
   })
 
+  it('keeps what a dangling denyWrite link leads to', () => {
+    symlinkSync(join(folder, 'target'), join(folder, 'link'))
+    spawnSync(
+      wrap(`echo x > ${folder}/target`, {
+        networkOnly: { denyWrite: [join(folder, 'link')] },
+      }),
+      { shell: true },
+    )
+    expect(existsSync(join(folder, 'target'))).toBe(false)
+  })
+
   it('moves neither a denyWrite folder nor what it holds', () => {
     const pinned = join(folder, 'pinned')
     mkdirSync(pinned)
