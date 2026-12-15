@@ -522,6 +522,21 @@ Unix sockets are **blocked by default** on both platforms.
 - **macOS**: Use `allowUnixSockets` to allow specific paths (e.g., `["/var/run/docker.sock"]`), or `allowAllUnixSockets: true` to allow all.
 - **Linux**: Blocking uses seccomp filters (x64/arm64 only). If seccomp isn't available, sockets are unrestricted and a warning is shown. Use `allowAllUnixSockets: true` to explicitly disable blocking.
 
+**Mach lookup** (macOS only): `network.allowMachLookup` lists extra Mach service names a command may look up. A trailing `*` matches a prefix (`com.example.*`). A name that is not listed is denied. `ignoreViolations` hides the log line and does not allow the lookup. `xcrun simctl` needs the CoreSimulator services below. They run outside the sandbox, so they are not allowed by default:
+
+```json
+{
+  "network": {
+    "allowMachLookup": [
+      "com.apple.CoreSimulator.CoreSimulatorService",
+      "com.apple.CoreSimulator.simdiskimaged"
+    ]
+  }
+}
+```
+
+A later `simctl` command can be denied for a further service. The violation names it; add that name the same way.
+
 #### Filesystem Configuration
 
 Uses two different patterns:
