@@ -78,16 +78,20 @@ describe.if(isMacOS)('macOS networkOnly', () => {
   })
 
   const onThisMac = ['ps', 'signal 0', 'terminal', 'own socket']
-  it.each<[MacOSSandboxParams['networkOnly'], string[]]>([
-    [undefined, []],
-    [{}, onThisMac],
+  it.each<[Partial<MacOSSandboxParams>, string[]]>([
+    [{}, []],
+    [{ networkOnly: {} }, onThisMac],
     [
-      { allowLocalBinding: true, allowUnixSockets: ['/private/tmp/'] },
+      {
+        networkOnly: {},
+        allowLocalBinding: true,
+        allowUnixSockets: ['/private/tmp/'],
+      },
       [...onThisMac, 'other socket', 'port'],
     ],
-  ])('under %p a command can use %p', (networkOnly, expected) => {
+  ])('under %p a command can use %p', (params, expected) => {
     const command = quote([process.execPath, 'tries.cjs', `${process.pid}`])
-    const { stdout } = spawnSync(wrap(command, { networkOnly }), {
+    const { stdout } = spawnSync(wrap(command, params), {
       shell: true,
       encoding: 'utf8',
       cwd: folder,
@@ -107,15 +111,24 @@ describe.if(isMacOS)('macOS networkOnly', () => {
     expect(existsSync(own)).toBe(true)
   })
 
-  it('moves neither a denyMove folder nor what it holds', () => {
+  it('moves neither a denyWrite folder nor what it holds', () => {
     const pinned = join(folder, 'pinned')
     mkdirSync(pinned)
     writeFileSync(join(pinned, 'file'), '')
     const command = `mv ${pinned}/file ${folder}/file; mv ${pinned} ${folder}/moved`
-    spawnSync(wrap(command, { networkOnly: { denyMove: [pinned] } }), {
+    spawnSync(wrap(command, { networkOnly: { denyWrite: [pinned] } }), {
       shell: true,
     })
     expect(existsSync(join(pinned, 'file'))).toBe(true)
+  })
+
+  it('has Node use the proxy', () => {
+    const command = 'echo $NODE_USE_ENV_PROXY'
+    const { stdout } = spawnSync(wrap(command, { networkOnly: {} }), {
+      shell: true,
+      encoding: 'utf8',
+    })
+    expect(stdout).toBe('1\n')
   })
 
   it('runs under the outer sandbox when it is in one', () => {

@@ -1233,17 +1233,11 @@ export const SandboxRuntimeConfigSchema = z
           'Default: false.',
       ),
     networkOnly: z
-      .object({
-        allowLocalBinding: z.boolean().optional(),
-        allowMachLookup: z.array(z.string()).optional(),
-        allowUnixSockets: z.array(z.string()).optional(),
-        denyWrite: z.array(z.string()).optional(),
-        denyMove: z.array(z.string()).optional(),
-      })
+      .object({ denyWrite: z.array(z.string()).optional() })
       .optional()
       .describe(
         'macOS only, with filesystem.disabled. Restrict only the network, and the apps and ' +
-          'services that could use it for a command, less what this allows.',
+          'services that could use it for a command.',
       ),
     ripgrep: RipgrepConfigSchema.optional().describe(
       'Custom ripgrep configuration (default: { command: "rg" })',

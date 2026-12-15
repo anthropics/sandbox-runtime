@@ -1069,7 +1069,6 @@ function generateSandboxProfile({
   allowAppleEvents = false,
   networkOnly = false,
   denyWrite = [],
-  denyMove = [],
   logTag,
 }: {
   readConfig: FsReadRestrictionConfig | undefined
@@ -1089,7 +1088,6 @@ function generateSandboxProfile({
   allowAppleEvents?: boolean
   networkOnly?: boolean
   denyWrite?: string[]
-  denyMove?: string[]
   logTag: string
 }): string {
   const profile: string[] = [
@@ -1401,13 +1399,6 @@ function generateSandboxProfile({
   profile.push(
     ...generateWriteRules(writeConfig, logTag, allowGitConfig, writeRoots),
   )
-  if (networkOnly) {
-    profile.push(
-      // The user's tmux runs what it is sent outside the sandbox. Its socket
-      // must not be moved to where a command may connect.
-      `(deny file-write-unlink (regex #"^/private/tmp/tmux-[0-9]+(/|$)") (with message "${logTag}"))`,
-    )
-  }
   const deniedWrites = denyWrite.map(toLiteralPathEntry)
   profile.push(
     ...renderRule(
@@ -1417,12 +1408,6 @@ function generateSandboxProfile({
       logTag,
     ),
     ...generateMoveBlockingRules(deniedWrites, logTag),
-    ...renderRule(
-      'deny',
-      ['file-write-unlink'],
-      new Set(denyMove.map(toLiteralPathEntry).map(denyPathFilter)),
-      logTag,
-    ),
   )
 
   // Read-denied paths inside write roots: the read section's unlink/create
@@ -1456,8 +1441,11 @@ function generateSandboxProfile({
   }
 
   if (networkOnly) {
-    // Typing into the user's terminal. Last, so nothing above allows it again.
     profile.push(
+      // The user's tmux runs what it is sent outside the sandbox. Its socket
+      // must not be moved to where a command may connect.
+      `(deny file-write-unlink (regex #"^/private/tmp/tmux-[0-9]+(/|$)") (with message "${logTag}"))`,
+      // Typing into the user's terminal. Last, so nothing above allows it again.
       `(if (defined? 'TIOCSTI) (deny file-ioctl (ioctl-command TIOCSTI) (with message "${logTag}")))`,
     )
   }
@@ -1569,9 +1557,10 @@ export function wrapCommandWithSandboxMacOS(
   const logTag = generateLogTag(attributionCommand)
 
   // With ps, a command could read what its own environment hides.
-  const isNetworkOnly =
-    networkOnly !== undefined && !hasWriteRestrictions && !hasEnvRestrictions
-  const tempFolder = isNetworkOnly ? ensureOwnFolder() : undefined
+  const tempFolder =
+    networkOnly && !hasWriteRestrictions && !hasEnvRestrictions
+      ? ensureOwnFolder()
+      : undefined
 
   const profile = generateSandboxProfile({
     readConfig,
@@ -1589,19 +1578,12 @@ export function wrapCommandWithSandboxMacOS(
     enableWeakerNetworkIsolation,
     allowAppleEvents,
     denyWrite: networkOnly?.denyWrite,
-    denyMove: networkOnly?.denyMove,
     logTag,
     ...(tempFolder !== undefined && {
       networkOnly: true,
-      allowLocalBinding: allowLocalBinding ?? networkOnly?.allowLocalBinding,
-      allowUnixSockets: [
-        ...(allowUnixSockets ?? []),
-        ...(networkOnly?.allowUnixSockets ?? []),
-        tempFolder,
-      ],
+      allowUnixSockets: [...(allowUnixSockets ?? []), tempFolder],
       allowMachLookup: [
         ...(allowMachLookup ?? []),
-        ...(networkOnly?.allowMachLookup ?? []),
         // Folder watching and the process list.
         'com.apple.FSEvents',
         'com.apple.sysmond',
@@ -1624,6 +1606,8 @@ export function wrapCommandWithSandboxMacOS(
       `TMPDIR=${tempFolder}`,
       'TMUX=',
       `TMUX_TMPDIR=${tempFolder}`,
+      // Node's fetch reads the proxy variables only with this set.
+      'NODE_USE_ENV_PROXY=1',
     )
   }
 
@@ -1729,7 +1713,7 @@ export function wrapCommandWithSandboxMacOS(
 
   // Inside another such sandbox macOS refuses a second one and sandbox-exec
   // exits with 71. The first one limits the command already.
-  return isNetworkOnly && process.env.SANDBOX_RUNTIME
+  return tempFolder !== undefined && process.env.SANDBOX_RUNTIME
     ? quote([
         '/bin/sh',
         '-pc',
