@@ -1047,6 +1047,7 @@ export const RipgrepConfigSchema = z.object({
 export const GitConfigSchema = z.object({
   safeDirectories: z
     .array(z.string())
+    .default([])
     .describe(
       'Directories git should treat as safe (`safe.directory`) even though ' +
         "they're owned by a different user inside the sandbox. Use for the " +

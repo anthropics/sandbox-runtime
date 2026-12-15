@@ -20,7 +20,10 @@ const network = { allowedDomains: [], deniedDomains: [] }
 describe('the default keys', () => {
   it('leave a config without them as it is', () => {
     const config = { network, filesystem: { ...lists, disabled: true } }
-    expect(SandboxRuntimeConfigSchema.parse(config)).toEqual(config)
+    expect(SandboxRuntimeConfigSchema.parse({ ...config, git: {} })).toEqual({
+      ...config,
+      git: { safeDirectories: [] },
+    })
   })
 
   it.each([
