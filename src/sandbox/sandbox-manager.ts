@@ -1102,6 +1102,7 @@ async function startMuxProxyServer(
     httpServer: httpProxyServer,
     handleSocksConnection: s => socksProxyServer!.handleConnection(s),
     httpBackendPortRange: portRange,
+    httpBackendOnTcp: config?.networkOnly !== undefined,
   })
 
   const mux = muxProxyServer
@@ -3011,6 +3012,7 @@ async function wrapWithSandboxOnce(
         gitSafeDirectories,
         enableWeakerNetworkIsolation: getEnableWeakerNetworkIsolation(),
         allowAppleEvents: getAllowAppleEvents(),
+        networkOnly: config?.networkOnly,
         binShell,
       })
 

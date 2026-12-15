@@ -1,5 +1,6 @@
 import { quote } from '../utils/shell-quote.js'
 import { spawn } from 'child_process'
+import * as fs from 'fs'
 import * as path from 'path'
 import { logForDebugging } from '../utils/debug.js'
 import { whichSync } from '../utils/which.js'
@@ -31,7 +32,10 @@ import type {
   FsReadRestrictionConfig,
   FsWriteRestrictionConfig,
 } from './sandbox-schemas.js'
-import type { IgnoreViolationsConfig } from './sandbox-config.js'
+import type {
+  IgnoreViolationsConfig,
+  SandboxRuntimeConfig,
+} from './sandbox-config.js'
 
 export interface MacOSSandboxParams {
   command: string
@@ -86,6 +90,7 @@ export interface MacOSSandboxParams {
   gitSafeDirectories?: readonly string[]
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
+  networkOnly?: SandboxRuntimeConfig['networkOnly']
   binShell?: string
 }
 
@@ -147,6 +152,9 @@ export type SandboxViolationCallback = (
 ) => void
 
 const sessionSuffix = `_${Math.random().toString(36).slice(2, 11)}_SBX`
+
+/** TMPDIR of commands under networkOnly, where they may have Unix sockets. */
+let ownFolder: string | undefined
 
 /**
  * Generate a unique log tag for sandbox monitoring
@@ -1059,6 +1067,8 @@ function generateSandboxProfile({
   allowGitConfig = false,
   enableWeakerNetworkIsolation = false,
   allowAppleEvents = false,
+  networkOnly = false,
+  denyWrite = [],
   logTag,
 }: {
   readConfig: FsReadRestrictionConfig | undefined
@@ -1076,11 +1086,22 @@ function generateSandboxProfile({
   allowGitConfig?: boolean
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
+  networkOnly?: boolean
+  denyWrite?: string[]
   logTag: string
 }): string {
   const profile: string[] = [
     '(version 1)',
-    `(deny default (with message "${logTag}"))`,
+    ...(networkOnly
+      ? [
+          '(allow default)',
+          // A command could reach other hosts by any of these, some through
+          // programs outside the sandbox.
+          `(deny appleevent-send file-mount job-creation lsopen mach-lookup mach-priv-task-port mach-task-name network* process-info-setcontrol signal system-socket (with message "${logTag}"))`,
+          // Raw packets.
+          `(deny file-ioctl (regex #"^/dev/bpf") (with message "${logTag}"))`,
+        ]
+      : [`(deny default (with message "${logTag}"))`]),
     '',
     `; LogTag: ${logTag}`,
     '',
@@ -1088,6 +1109,15 @@ function generateSandboxProfile({
     '; Process permissions',
     '(allow process-exec)',
     '(allow process-fork)',
+    ...(networkOnly
+      ? [
+          // ps is setuid, and macOS does not run those in a sandbox.
+          '(allow process-exec* (literal "/bin/ps") (with no-sandbox))',
+          // Only asks whether a process runs. Language servers exit when
+          // their parent seems not to.
+          '(allow signal (signal-number 0))',
+        ]
+      : []),
     '(allow process-info* (target same-sandbox))',
     '(allow signal (target same-sandbox))',
     '(allow mach-priv-task-port (target same-sandbox))',
@@ -1304,12 +1334,16 @@ function generateSandboxProfile({
       // Allow specific Unix socket paths
       for (const socketPath of allowUnixSockets) {
         const normalizedPath = normalizePathForSandbox(socketPath)
+        // For sockets alone: macOS refuses to link a file into a folder that
+        // allows more for it, and commands link files into TMPDIR.
+        if (networkOnly) profile.push('(with-filter (vnode-type SOCKET)')
         profile.push(
           `(allow network-bind (local unix-socket (subpath ${escapePath(normalizedPath)})))`,
         )
         profile.push(
           `(allow network-outbound (remote unix-socket (subpath ${escapePath(normalizedPath)})))`,
         )
+        if (networkOnly) profile.push(')')
       }
     }
     // If both allowAllUnixSockets and allowUnixSockets are false/undefined/empty, Unix sockets are blocked by default
@@ -1365,6 +1399,16 @@ function generateSandboxProfile({
   profile.push(
     ...generateWriteRules(writeConfig, logTag, allowGitConfig, writeRoots),
   )
+  const deniedWrites = denyWrite.map(toLiteralPathEntry)
+  profile.push(
+    ...renderRule(
+      'deny',
+      ['file-write*'],
+      new Set(deniedWrites.map(denyPathFilter)),
+      logTag,
+    ),
+    ...generateMoveBlockingRules(deniedWrites, logTag),
+  )
 
   // Read-denied paths inside write roots: the read section's unlink/create
   // re-allow for write roots (and the write section's file-write* allows)
@@ -1396,6 +1440,16 @@ function generateSandboxProfile({
     profile.push(')')
   }
 
+  if (networkOnly) {
+    profile.push(
+      // The user's tmux runs what it is sent outside the sandbox. Its socket
+      // must not be moved to where a command may connect.
+      `(deny file-write-unlink (regex #"^/private/tmp/tmux-[0-9]+(/|$)") (with message "${logTag}"))`,
+      // Typing into the user's terminal. Last, so nothing above allows it again.
+      `(if (defined? 'TIOCSTI) (deny file-ioctl (ioctl-command TIOCSTI) (with message "${logTag}")))`,
+    )
+  }
+
   return profile.join('\n')
 }
 
@@ -1404,6 +1458,17 @@ function generateSandboxProfile({
  */
 function escapePath(pathStr: string): string {
   return JSON.stringify(pathStr)
+}
+
+function ensureOwnFolder(): string {
+  // Not existsSync, which would follow a link that a command put there.
+  if (
+    ownFolder === undefined ||
+    !fs.lstatSync(ownFolder, { throwIfNoEntry: false })?.isDirectory()
+  ) {
+    ownFolder = fs.mkdtempSync('/private/tmp/srt-')
+  }
+  return ownFolder
 }
 
 /**
@@ -1436,6 +1501,7 @@ export function wrapCommandWithSandboxMacOS(
     gitSafeDirectories,
     enableWeakerNetworkIsolation = false,
     allowAppleEvents = false,
+    networkOnly,
     binShell,
   } = params
 
@@ -1490,6 +1556,12 @@ export function wrapCommandWithSandboxMacOS(
   const attributionCommand = attributionKeyFor(command, commandId)
   const logTag = generateLogTag(attributionCommand)
 
+  // With ps, a command could read what its own environment hides.
+  const tempFolder =
+    networkOnly && !hasWriteRestrictions && !hasEnvRestrictions
+      ? ensureOwnFolder()
+      : undefined
+
   const profile = generateSandboxProfile({
     readConfig,
     libraryDenyEntries,
@@ -1505,7 +1577,18 @@ export function wrapCommandWithSandboxMacOS(
     allowGitConfig,
     enableWeakerNetworkIsolation,
     allowAppleEvents,
+    denyWrite: networkOnly?.denyWrite,
     logTag,
+    ...(tempFolder !== undefined && {
+      networkOnly: true,
+      allowUnixSockets: [...(allowUnixSockets ?? []), tempFolder],
+      allowMachLookup: [
+        ...(allowMachLookup ?? []),
+        // Folder watching and the process list.
+        'com.apple.FSEvents',
+        'com.apple.sysmond',
+      ],
+    }),
   })
 
   // Generate proxy environment variables using shared utility
@@ -1517,6 +1600,16 @@ export function wrapCommandWithSandboxMacOS(
     writeConfig === undefined,
     encodeSandboxedCommand(attributionCommand),
   )
+  if (tempFolder !== undefined) {
+    // tmux then starts a server in the sandbox and cannot reach the user's.
+    proxyEnvArgs.push(
+      `TMPDIR=${tempFolder}`,
+      'TMUX=',
+      `TMUX_TMPDIR=${tempFolder}`,
+      // Node's fetch reads the proxy variables only with this set.
+      'NODE_USE_ENV_PROXY=1',
+    )
+  }
 
   // JAVA_TOOL_OPTIONS carries two things for JVMs in the sandbox:
   //
@@ -1589,7 +1682,8 @@ export function wrapCommandWithSandboxMacOS(
   // Use `env` command to set environment variables - each VAR=value is a separate
   // argument that quote() escapes properly, avoiding shell quoting issues
   const wrappedCommand = quote([
-    'env',
+    // By path where commands can write to every folder on PATH.
+    networkOnly ? '/usr/bin/env' : 'env',
     ...unsetEnvArgs,
     ...setEnvArgs,
     ...proxyEnvArgs,
@@ -1617,7 +1711,16 @@ export function wrapCommandWithSandboxMacOS(
     }`,
   )
 
-  return wrappedCommand
+  // Inside another such sandbox macOS refuses a second one and sandbox-exec
+  // exits with 71. The first one limits the command already.
+  return tempFolder !== undefined && process.env.SANDBOX_RUNTIME
+    ? quote([
+        '/bin/sh',
+        '-pc',
+        `/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; [ $? = 71 ] && exec ${quote([shell, '-c', command])} "$@"; exec ${wrappedCommand} "$@"`,
+        '/bin/sh',
+      ])
+    : wrappedCommand
 }
 
 /**
