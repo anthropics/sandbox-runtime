@@ -1309,6 +1309,26 @@ function generateSandboxProfile({
   if (!needsNetworkRestriction) {
     profile.push('(allow network*)')
   } else {
+    // sendfile(2) reaches Seatbelt as network-outbound with no peer
+    // address (XNU passes NULL to mac_socket_check_send), so none of the
+    // (remote ip ...) allows below can match it, and Go's net/http fails
+    // with EPERM when it serves or uploads a file (#860). Admit outbound
+    // checks that carry no IP peer on IP sockets. connect() and sendto()
+    // always carry one, so egress is still decided by the rules below.
+    // Restricted to AF_INET/AF_INET6 so connect() to a Unix socket, which
+    // also has no IP peer, stays governed by allowUnixSockets.
+    // Never use (local ip ...) for this: an unbound socket's source
+    // address matches it, which allows every destination.
+    // Keep this before the (remote ...) rules: emitted after them,
+    // connect() to localhost was denied in testing.
+    profile.push(
+      '(allow network-outbound',
+      '  (require-all',
+      '    (require-any',
+      '      (socket-domain AF_INET)',
+      '      (socket-domain AF_INET6))',
+      '    (require-not (remote ip "*:*"))))',
+    )
     // Allow local binding if requested.
     //
     // bind/inbound use (local ip "*:*") instead of "localhost:*" because modern
