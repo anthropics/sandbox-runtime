@@ -334,7 +334,8 @@ async function main(): Promise<void> {
     .argument('[args...]')
     .action(async (args: string[]) => {
       const { runProxyCli } = await import('./proxy-cli.js')
-      await runProxyCli(args)
+      // Commander consumes -d/--debug as a parent option even after "proxy".
+      await runProxyCli(program.opts().debug ? ['--debug', ...args] : args)
     })
 
   // Default command - run command in sandbox
