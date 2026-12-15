@@ -459,6 +459,7 @@ Uses an **allow-only pattern** - all network access is denied by default.
   - IPv6 literals must be bracketed, RFC 3986-style: `[::1]`, `[2001:db8::1]:443`. An unbracketed multi-colon entry is rejected as ambiguous (`2001:db8::1:443` is itself a valid address).
 - `network.deniedDomains` - Array of denied domains (checked first, takes precedence over allowedDomains). Same `:port` suffix, and a bare `*` (or `*:22`) is accepted for deny-all.
 - `network.deniedDomainReasons` - Optional map from a `deniedDomains` entry (matched by exact string) to a model-facing reason that appears in the `<sandbox_violations>` line when that entry denies a connection — say what is blocked and the sanctioned alternative (e.g. `{"github.com:22": "SSH pushes to GitHub are blocked; use an https:// remote"}`). Entries without a reason report a generic one. For SSH destinations (port 22), the reason is also delivered in-band: an SSH client tunneled through a no-auth SOCKS ProxyCommand (e.g. BSD `nc -X 5`) receives a pre-key-exchange SSH disconnect whose description is the reason, which OpenSSH prints verbatim — keep such reasons under ~400 ASCII characters, imperative first, since OpenSSH truncates and escapes non-ASCII. A client that does authenticate, as the `GIT_SSH_COMMAND` srt injects does, gets the reason on any port as the status phrase of the `403` that answers its CONNECT, which is what that command, and many an HTTP client, prints. There it is cleaned and cut as in the violation line, and every non-ASCII character becomes `?`, since clients disagree on how to read one in a status line.
+- `network.allowRead`, `allowWrite`, `askRead`, `askWrite`, `denyRead`, `denyWrite` - Rules on requests, see below.
 - `network.allowLocalBinding` - Let sandboxed commands use local ports directly (boolean, default: false). macOS: bind and accept on any local port, and connect to `localhost` on any port. Windows: connect to loopback addresses on any TCP or UDP port; it is part of the machine-wide install, see [Local servers on Windows](#local-servers-on-windows). Linux: ignored — the sandbox has its own network namespace, whose loopback is always usable and is not the host's.
 - `network.allowLocalPorts` - macOS only: ports on `localhost` that sandboxed commands may connect to directly (e.g. `[5432]`). Grants no binding or accepting. What listens there runs outside the sandbox, so a local proxy on such a port carries traffic past the allowlist.
 
@@ -493,6 +494,34 @@ These two are read at each CONNECT, so `updateConfig` changes them for the tunne
   }
 }
 ```
+
+**Rules on requests.** These lists are named and written like the filesystem's. A read is a `GET` or `HEAD` request with no body, and anything else is a write. A write gets an answer too, so `allowWrite` covers reads, and `askRead` and `denyRead` cover writes.
+
+```json
+{
+  "network": {
+    "allowedDomains": [],
+    "deniedDomains": [],
+    "tlsTerminate": {},
+    "allowRead": ["docs.example.com"],
+    "allowWrite": ["git.example.com"],
+    "denyWrite": [
+      "git.example.com/admin",
+      {
+        "path": "git.example.com/**/git-receive-pack",
+        "unless": ["git.example.com/my-org"],
+        "reason": "Push to my-org only"
+      }
+    ]
+  }
+}
+```
+
+- An entry is a host as in `allowedDomains`, then an optional path with the filesystem's globs. In the ask and deny lists a host takes `*` anywhere (`*-upload.example.com`). The path is matched decoded, in any letter case and without the query. An entry covers what is under it, except a glob in an allow list or in `unless`, which matches exactly.
+- A deny beats an ask, and an ask beats an allow. Unlike for files, `allowRead` doesn't reopen `denyRead`: exceptions go in `unless`.
+- A host in `allowRead` or `allowWrite` needs no `allowedDomains` entry, but masked credentials still go by `allowedDomains`. A request to it that neither list covers is asked about, whatever `allowedDomains` says.
+- A host whose requests a rule has to read is refused unless `tlsTerminate` was set when the proxy started and `excludeDomains` leaves the host out. A tunnel to it that hides the requests, such as SSH or SOCKS, is asked about, or refused where a deny rule names the host.
+- Library consumers answer what is asked with `network.ruleCallbacks.ask`, and judge an entry's `when` with `ruleCallbacks.holds`. Without them, both are refused.
 
 **Request rewriting** (with `network.filterRequest`, set by library consumers): an allow decision may also carry header edits (`removeHeaders`, `setHeaders`) and an `onResponse` observer, and a deny decision may choose its status (403 by default). These options are read when the proxy starts; `updateConfig` does not change them.
 

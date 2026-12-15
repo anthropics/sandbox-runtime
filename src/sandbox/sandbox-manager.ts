@@ -12,6 +12,11 @@ import {
 } from './path-entries.js'
 import type { Readable, Writable } from 'node:stream'
 import { createHttpProxyServer } from './http-proxy.js'
+import {
+  hasNetworkRules,
+  judgeConnection,
+  refusalOfRequest,
+} from './network-rules.js'
 import { assertTlsTerminationSupported } from './emitted-connection.js'
 import { createSocksProxyServer } from './socks-proxy.js'
 import type { SocksProxyWrapper } from './socks-proxy.js'
@@ -771,12 +776,37 @@ function deniedDomainReason(entry: string): string {
   return (own ? reasons[entry] : undefined) ?? 'host is on the deny list'
 }
 
+/** Whether the running proxy was given a request filter, which it takes only at its start. */
+let proxyFiltersRequests = false
+
+async function judgeConnectionByRules(
+  host: string,
+  port: number,
+  isTunnel: boolean,
+): Promise<string | true | undefined> {
+  if (!config || !hasNetworkRules(config.network)) return undefined
+  const isRead =
+    proxyFiltersRequests && mitmCA && shouldTerminateTLSForHost(host)
+  try {
+    const answer = await judgeConnection(
+      config.network,
+      canonicalizeHost(host) ?? host,
+      port,
+      !isRead ? 'unread' : isTunnel ? 'tunnel' : 'read',
+    )
+    return typeof answer === 'string' ? sanitizeDenialReason(answer) : answer
+  } catch {
+    return 'permission prompt failed'
+  }
+}
+
 async function filterNetworkRequest(
   port: number,
   host: string,
   sandboxAskCallback: SandboxAskCallback | undefined,
   encodedCommand?: string,
   explain?: (reason: string) => void,
+  isTunnel = false,
 ): Promise<boolean> {
   const denied = (reason: string): false => {
     recordOutboundDeny(host, port, reason, encodedCommand)
@@ -818,6 +848,9 @@ async function filterNetworkRequest(
     }
   }
 
+  const byRules = await judgeConnectionByRules(host, port, isTunnel)
+  if (typeof byRules === 'string') return denied(byRules)
+
   // Check allowed domains
   for (const allowedDomain of config.network.allowedDomains) {
     if (matchesDomainPatternWithPort(canonicalHost, port, allowedDomain)) {
@@ -825,6 +858,8 @@ async function filterNetworkRequest(
       return true
     }
   }
+
+  if (byRules) return true
 
   // strictAllowlist makes the configured allowlist deterministic enforcement:
   // neither a per-command allow list nor the callback below can widen it.
@@ -1013,6 +1048,10 @@ async function startMuxProxyServer(
 ): Promise<number> {
   const injectCredentials = buildCredentialInjector()
   const injectBodyCredentials = buildBodyCredentialInjector()
+  const filterRequest = config?.network.filterRequest
+  proxyFiltersRequests =
+    filterRequest !== undefined ||
+    (config !== undefined && hasNetworkRules(config.network))
   httpProxyServer = createHttpProxyServer({
     filter: (port, host, _socket, encodedCommand, explain) =>
       filterNetworkRequest(
@@ -1025,7 +1064,27 @@ async function startMuxProxyServer(
     getMitmSocketPath,
     mitmCA,
     shouldTerminateTLS: shouldTerminateTLSForHost,
-    filterRequest: config?.network.filterRequest,
+    // The rules come last, so that no yes is spent on a request that is refused anyway.
+    filterRequest: proxyFiltersRequests
+      ? async (request, info) => {
+          const decision = (await filterRequest?.(request, info)) ?? {
+            action: filterRequest ? 'deny' : 'allow',
+          }
+          const reason =
+            decision.action !== 'allow'
+              ? undefined
+              : config
+                ? await refusalOfRequest(config.network, request, info)
+                : 'sandbox policy unavailable'
+          return reason === undefined ? decision : { action: 'deny', reason }
+        }
+      : undefined,
+    refuseTunnel: async (port, host, encodedCommand) => {
+      const byRules = await judgeConnectionByRules(host, port, true)
+      if (typeof byRules !== 'string') return false
+      recordOutboundDeny(host, port, byRules, encodedCommand)
+      return true
+    },
     plaintextHeaderSet: config?.network.allowPlaintextHeaderSet,
     stripResponseHeaders: config?.network.stripResponseHeaders,
     refuseOpaqueTunnels: config?.network.refuseOpaqueTunnels,
@@ -1067,7 +1126,14 @@ async function startMuxProxyServer(
 
   socksProxyServer = createSocksProxyServer({
     filter: (port, host, encodedCommand) =>
-      filterNetworkRequest(port, host, sandboxAskCallback, encodedCommand),
+      filterNetworkRequest(
+        port,
+        host,
+        sandboxAskCallback,
+        encodedCommand,
+        undefined,
+        true,
+      ),
     getMitmSocketPath,
     parentProxy,
     lookupFor: directLookup,
@@ -3567,11 +3633,12 @@ function updateConfig(newConfig: SandboxRuntimeConfig): void {
   // previous config fully in effect.
   const nextGuard = createResolvedAddressGuard(newConfig.network)
   // Deep clone the config to avoid mutations. structuredClone cannot clone
-  // functions, so pull filterRequest out, clone the rest, and put it back —
+  // functions, so pull the callbacks out, clone the rest, and put them back —
   // a function reference is immutable in the sense that matters here.
-  const { filterRequest, ...rest } = newConfig.network
+  const { filterRequest, ruleCallbacks, ...rest } = newConfig.network
   config = structuredClone({ ...newConfig, network: rest })
   config.network.filterRequest = filterRequest
+  config.network.ruleCallbacks = ruleCallbacks
   configInstalls++
   resolvedAddressGuard = nextGuard
   // Re-resolve parent proxy so hot-reload picks up changes. Note: the proxy
