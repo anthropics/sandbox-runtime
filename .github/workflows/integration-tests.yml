@@ -15,6 +15,7 @@ jobs:
   integration-tests:
     name: Tests (${{ matrix.os }} / ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
 
     strategy:
       fail-fast: false
@@ -29,9 +30,13 @@ jobs:
           - arch: x86-64
             runner: macos-15-large
             os: macos
+            ripgrep-target: x86_64-apple-darwin
+            ripgrep-sha256: aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa
           - arch: arm64
             runner: macos-15
             os: macos
+            ripgrep-target: aarch64-apple-darwin
+            ripgrep-sha256: 5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1
           # Windows legs build srt-win, run the Rust smoke scripts,
           # then the TS integration suite (test/sandbox/winsrt.test.ts).
           - arch: x86-64
@@ -417,10 +422,19 @@ jobs:
           echo "Testing bwrap namespace creation..."
           bwrap --unshare-pid --unshare-user --cap-drop ALL --ro-bind / / --proc /proc true
 
-      - name: Install system dependencies (macOS)
+      # Not from Homebrew: it has stopped building bottles for Intel, and
+      # compiles LLVM and Rust for hours instead. zsh comes with macOS.
+      - name: Install ripgrep (macOS)
         if: matrix.os == 'macos'
+        working-directory: ${{ runner.temp }}
         run: |
-          brew install ripgrep zsh
+          version=16.0.0
+          name=ripgrep-$version-${{ matrix.ripgrep-target }}
+          curl -fsSLO --max-time 60 --retry 3 --retry-all-errors "https://github.com/BurntSushi/ripgrep/releases/download/$version/$name.tar.gz"
+          echo "${{ matrix.ripgrep-sha256 }}  $name.tar.gz" | shasum -a 256 -c
+          tar -xzf "$name.tar.gz"
+          "./$name/rg" --version
+          echo "$PWD/$name" >> "$GITHUB_PATH"
 
       - name: Install Node dependencies
         if: matrix.os != 'windows'
