@@ -992,6 +992,7 @@ describe.if(isMacOS)('macOS Seatbelt allowMachLookup', () => {
       allowMachLookup: [
         'com.apple.CoreSimulator.CoreSimulatorService',
         'com.apple.CoreSimulator.simdiskimaged',
+        'com.apple.CoreSimulator.SimLaunchHost-*',
         '2BUA8C4S2C.com.1password.*',
       ],
       readConfig: undefined,
@@ -1003,6 +1004,9 @@ describe.if(isMacOS)('macOS Seatbelt allowMachLookup', () => {
     )
     expect(wrappedCommand).toContain(
       '(allow mach-lookup (global-name "com.apple.CoreSimulator.simdiskimaged"))',
+    )
+    expect(wrappedCommand).toContain(
+      '(allow mach-lookup (global-name-prefix "com.apple.CoreSimulator.SimLaunchHost-"))',
     )
     expect(wrappedCommand).toContain(
       '(allow mach-lookup (global-name-prefix "2BUA8C4S2C.com.1password."))',

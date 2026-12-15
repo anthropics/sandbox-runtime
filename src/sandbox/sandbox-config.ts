@@ -759,8 +759,9 @@ export const NetworkConfigSchema = z.object({
         'A trailing "*" matches a prefix (for example ' +
         '"2BUA8C4S2C.com.1password.*"). Needed for tools such as the ' +
         '1Password CLI, Playwright, and the iOS Simulator. xcrun simctl ' +
-        'needs "com.apple.CoreSimulator.CoreSimulatorService" and ' +
-        '"com.apple.CoreSimulator.simdiskimaged", which are not allowed ' +
+        'needs "com.apple.CoreSimulator.CoreSimulatorService", ' +
+        '"com.apple.CoreSimulator.simdiskimaged" and ' +
+        '"com.apple.CoreSimulator.SimLaunchHost-*", which are not allowed ' +
         'by default.',
     ),
   httpProxyPort: z
