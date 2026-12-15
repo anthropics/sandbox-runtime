@@ -214,3 +214,17 @@ describe('mux-proxy first-byte dispatch', () => {
     if (typeof address === 'string') expect(existsSync(address)).toBe(false)
   })
 })
+
+describe('mux-proxy httpBackendOnTcp', () => {
+  it('has the HTTP backend listen on a port, not on a socket file', async () => {
+    const httpServer = createHttpServer()
+    const mux = createMuxProxyServer({
+      httpServer,
+      handleSocksConnection: sock => sock.destroy(),
+      httpBackendOnTcp: true,
+    })
+    const port = await mux.listenHttpBackend()
+    expect(httpServer.address()).toMatchObject({ address: '127.0.0.1', port })
+    await mux.close()
+  })
+})
