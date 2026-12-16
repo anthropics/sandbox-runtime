@@ -66,6 +66,7 @@ describe('network rules', () => {
     ['POST git.invalid/me/a%2F..%2F..%2Facme/push', 'refused'],
     ['POST git.invalid/acme/a%ff%2F..%2F..%2Fme/push', 'refused'],
     ['POST git.invalid/acme/..;/me/push', 'refused'],
+    ['POST git.invalid/me;x/push', 'refused'],
     ['GET git.invalid/private', 'request'],
     ['GET git.invalid/private.json', 'request'],
     ['GET git.invalid/a%20b', 'request'],

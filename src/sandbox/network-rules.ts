@@ -317,9 +317,9 @@ export async function refusalOfRequest(
   const path = decoded(url.pathname)
   if (
     info?.requestTargetIsAmbiguous ||
-    /(^|\/)\.\.?([/;]|$)|\\|%2[ef]|%5c/i.test(path)
+    /(^|\/)\.\.?([/;]|$)|;.*\/|\\|%2[ef]|%5c/is.test(path)
   ) {
-    return 'a server can read this path in more than one way; send it with no dot segments, backslashes or doubled leading slashes'
+    return 'a server can read this path in more than one way; send it with no dot segments, backslashes, doubled leading slashes or `;` ahead of a slash'
   }
   const method = hidesWrite(request.headers) ? 'POST' : request.method
   const held = new Map<unknown, boolean | undefined>()
