@@ -2098,7 +2098,7 @@ export async function ensurePersistentWindowsCa(
   if (!opts.force) {
     const on = readValid()
     if (on && on.notAfter.getTime() - Date.now() > horizonMs) {
-      return await finish(on.certPem, on.keyPem, on.thumbprint, false)
+      return finish(on.certPem, on.keyPem, on.thumbprint, false)
     }
     if (on) {
       logForDebugging(
@@ -2141,7 +2141,7 @@ export async function ensurePersistentWindowsCa(
     keyPem: gen.keyPem,
     thumbprint: certThumbprint(gen.certPem),
   }
-  return await finish(certPem, keyPem, thumbprint, true)
+  return finish(certPem, keyPem, thumbprint, true)
 }
 
 export interface WindowsInstallOptions {

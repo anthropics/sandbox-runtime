@@ -3280,7 +3280,7 @@ async function wrapWithSandboxArgv(
 
   // macOS/Linux: delegate to the existing string wrapper, then put
   // the result behind `<shell> -c` so the caller's argv-spawn works.
-  if (typeof binShell === 'object') {
+  if (binShell !== null && typeof binShell === 'object') {
     throw new Error(
       'binShell object form is Windows-only; pass a shell path string ' +
         'on macOS/Linux',
