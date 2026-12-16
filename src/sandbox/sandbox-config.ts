@@ -1232,6 +1232,13 @@ export const SandboxRuntimeConfigSchema = z
           'network restrictions), and can script running apps subject to TCC automation consent. ' +
           'Default: false.',
       ),
+    networkOnly: z
+      .object({ denyWrite: z.array(z.string()).optional() })
+      .optional()
+      .describe(
+        'macOS only, with filesystem.disabled. Restrict only the network, and the apps and ' +
+          'services that could use it for a command.',
+      ),
     ripgrep: RipgrepConfigSchema.optional().describe(
       'Custom ripgrep configuration (default: { command: "rg" })',
     ),
