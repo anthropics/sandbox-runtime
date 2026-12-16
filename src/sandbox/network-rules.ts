@@ -174,7 +174,7 @@ export function mustBeRead({ allow, ask, deny }: HostRules): boolean {
   )
 }
 
-/** Decoded, so that `/%61` and `//a` are `/a`. */
+/** Decoded, so that `/%61` and `//a` are `/a`. What can't be decoded gets a NUL. */
 function decoded(path: string): string {
   return path
     .split('/')
@@ -182,7 +182,7 @@ function decoded(path: string): string {
       try {
         return decodeURIComponent(segment)
       } catch {
-        return segment
+        return `\0${segment}`
       }
     })
     .join('/')
@@ -317,9 +317,9 @@ export async function refusalOfRequest(
   const path = decoded(url.pathname)
   if (
     info?.requestTargetIsAmbiguous ||
-    /(^|\/)\.\.?([/;]|$)|;.*\/|\\|%2[ef]|%5c/is.test(path)
+    /(^|\/)\.\.?([/;]|$)|;.*\/|\\|%2[ef]|%5c|\p{Cc}/isu.test(path)
   ) {
-    return 'a server can read this path in more than one way; send it with no dot segments, backslashes, doubled leading slashes or `;` ahead of a slash'
+    return "a server can read this path in more than one way; send it with no dot segments, backslashes, doubled leading slashes, control characters, escapes that aren't UTF-8 or `;` ahead of a slash"
   }
   const method = hidesWrite(request.headers) ? 'POST' : request.method
   const held = new Map<unknown, boolean | undefined>()
