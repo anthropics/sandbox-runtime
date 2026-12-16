@@ -298,6 +298,13 @@ export interface HttpProxyServerOptions {
    */
   refuseOpaqueTunnels?: boolean
 
+  /** Asked about a CONNECT that turns out to carry no TLS. True closes it. */
+  refuseTunnel?: (
+    port: number,
+    host: string,
+    encodedCommand?: string,
+  ) => Promise<boolean>
+
   /**
    * When true, a request whose Host header (or, on the TLS-terminated path,
    * whose TLS server name or absolute-form authority) does not name the
@@ -888,6 +895,10 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             reason: 'tunnel carries no TLS and cannot be inspected',
             encodedCommand: auth.encodedCommand,
           })
+          socket.destroy()
+          return
+        }
+        if (await options.refuseTunnel?.(port, hostname, auth.encodedCommand)) {
           socket.destroy()
           return
         }
