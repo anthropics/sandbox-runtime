@@ -118,6 +118,27 @@ describe('network rules', () => {
     ).toBeString()
   })
 
+  it.each([
+    ['GET', '0', 'GET'],
+    ['GET', '1', 'POST'],
+    ['PUT', '1', 'PUT'],
+  ])('asks about a %s of length %s as a %s', async (method, length, judged) => {
+    const asked: string[] = []
+    const ask = (question: RuleQuestion) => {
+      if ('method' in question) asked.push(question.method)
+      return 'no'
+    }
+    await refusalOfRequest(
+      { askRead: ['a.invalid/b'], ruleCallbacks: { ask } },
+      new Request('https://a.invalid/b', {
+        method,
+        headers: { 'content-length': length },
+      }),
+    )
+
+    expect(asked).toEqual([judged])
+  })
+
   it('refuses what is asked, and a condition, with no callbacks', async () => {
     for (const url of ['git.invalid/private', 'api.git.invalid/']) {
       expect(

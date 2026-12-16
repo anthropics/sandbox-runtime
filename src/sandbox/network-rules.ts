@@ -49,11 +49,16 @@ export type RuleVerdict =
 /**
  * What a yes would cover: everything at an `address`, a `tunnel` that can't
  * be read, a request that the host's allow rules leave `unlisted`, or one
- * `request`.
+ * `request`. `method` is the one the rules judged: a read that hides a write is a POST.
  */
 export type RuleQuestion = { host: string; port: number; rules: HostRule[] } & (
   | { about: 'address' | 'tunnel' }
-  | { about: 'unlisted' | 'request'; request: Request; path: string }
+  | {
+      about: 'unlisted' | 'request'
+      request: Request
+      method: string
+      path: string
+    }
 )
 
 export type RuleCallbacks = {
@@ -189,13 +194,17 @@ function decoded(path: string): string {
     .replace(/\/{2,}/g, '/')
 }
 
+function isRead(method: string): boolean {
+  return method === 'GET' || method === 'HEAD'
+}
+
 function covers(
   { paths, only }: Match & Pick<HostRule, 'only'>,
   method: string,
   path: string,
 ): boolean {
   return (
-    only !== (method === 'GET' || method === 'HEAD' ? 'writes' : 'reads') &&
+    only !== (isRead(method) ? 'writes' : 'reads') &&
     paths?.some(each => each.test(path)) !== false
   )
 }
@@ -321,7 +330,10 @@ export async function refusalOfRequest(
   ) {
     return "a server can read this path in more than one way; send it with no dot segments, backslashes, doubled leading slashes, control characters, escapes that aren't UTF-8 or `;` ahead of a slash"
   }
-  const method = hidesWrite(request.headers) ? 'POST' : request.method
+  const method =
+    isRead(request.method) && hidesWrite(request.headers)
+      ? 'POST'
+      : request.method
   const held = new Map<unknown, boolean | undefined>()
   for (const rule of Object.values(rules).flat()) {
     if (!covers(rule, method, path)) continue
@@ -343,7 +355,7 @@ export async function refusalOfRequest(
   })
   if (verdict.action === 'allow') return undefined
   if (verdict.action === 'deny') return verdict.reason
-  const asked = { host, port, request, path }
+  const asked = { host, port, request, method, path }
   return refusalUnlessYes(
     network,
     verdict.action === 'ask'
