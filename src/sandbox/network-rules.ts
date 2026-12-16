@@ -85,8 +85,8 @@ function pathRegex(path: string, grants: boolean): RegExp {
   const glob = removeTrailingGlobSuffix(path).replace(/\/$/, '')
   return new RegExp(
     !grants
-      ? // Many servers route `/a.json` and `/a;b` as `/a`.
-        globToRegex(glob).slice(0, -1) + '([/.;].*)?$'
+      ? // Many servers route `/a.json` and `/a;b` as `/a`, and `a%2Fb` as one segment.
+        globToRegex(glob).slice(0, -1).split('[^/]*').join('.*') + '([/.;].*)?$'
       : containsGlobChars(glob) && glob === path
         ? globToRegex(glob)
         : denyGlobRegex(glob),

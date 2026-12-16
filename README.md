@@ -517,7 +517,7 @@ These two are read at each CONNECT, so `updateConfig` changes them for the tunne
 }
 ```
 
-- An entry is a host as in `allowedDomains`, then an optional path with the filesystem's globs. In the ask and deny lists a host takes `*` anywhere (`*-upload.example.com`). The path is matched decoded, in any letter case and without the query. An entry covers what is under it, except a glob in an allow list or in `unless`, which matches exactly.
+- An entry is a host as in `allowedDomains`, then an optional path with the filesystem's globs. In the ask and deny lists a host takes `*` anywhere (`*-upload.example.com`), and a `*` in the path matches `/` too, as a segment can hold `%2F`. The path is matched decoded, in any letter case and without the query. An entry covers what is under it, except a glob in an allow list or in `unless`, which matches exactly.
 - A deny beats an ask, and an ask beats an allow. Unlike for files, `allowRead` doesn't reopen `denyRead`: exceptions go in `unless`.
 - A host in `allowRead` or `allowWrite` needs no `allowedDomains` entry, but masked credentials still go by `allowedDomains`. A request to it that neither list covers is asked about, whatever `allowedDomains` says.
 - A host whose requests a rule has to read is refused unless `tlsTerminate` was set when the proxy started and `excludeDomains` leaves the host out. A tunnel to it that hides the requests, such as SSH or SOCKS, is asked about, or refused where a deny rule names the host.

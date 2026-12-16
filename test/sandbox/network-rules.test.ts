@@ -32,7 +32,10 @@ const LISTS: NetworkRuleLists = {
     { path: 'api.git.invalid', when: 'no' },
     { path: 'odd.git.invalid', when: 'throw' },
   ],
-  denyWrite: [{ path: 'git.invalid/frozen/**', reason: 'frozen' }],
+  denyWrite: [
+    { path: 'git.invalid/frozen/**', reason: 'frozen' },
+    'git.invalid/projects/*/commits',
+  ],
 }
 
 function asking(answer: true | string = 'no') {
@@ -67,6 +70,7 @@ describe('network rules', () => {
     ['POST git.invalid/acme/a%ff%2F..%2F..%2Fme/push', 'refused'],
     ['POST git.invalid/acme/..;/me/push', 'refused'],
     ['POST git.invalid/me;x/push', 'refused'],
+    ['POST git.invalid/projects/a%2Fb/commits', 'refused'],
     ['GET git.invalid/private', 'request'],
     ['GET git.invalid/private.json', 'request'],
     ['GET git.invalid/a%20b', 'request'],
