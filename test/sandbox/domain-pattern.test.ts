@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'bun:test'
 import {
+  ipLiteralRules,
   isInjectHostCoveredByAllowedDomains,
   matchesDomainPattern,
   matchesDomainPatternWithPort,
@@ -229,6 +230,82 @@ describe('matchesDomainPatternWithPort', () => {
     expect(matchesDomainPatternWithPort('anything.test', 22, '*:22')).toBe(true)
     expect(matchesDomainPatternWithPort('anything.test', 23, '*:22')).toBe(
       false,
+    )
+  })
+})
+
+describe('canonicalization symmetry in domain pattern matching', () => {
+  test('matchesDomainPattern canonicalizes IPv6, IPv4-mapped IPv6, and non-canonical IPv4 patterns', () => {
+    expect(matchesDomainPattern('2001:db8::1', '2001:0db8::0001')).toBe(true)
+    expect(matchesDomainPattern('2001:db8::1', '[2001:0db8::0001]')).toBe(true)
+    expect(matchesDomainPattern('::1', '0:0:0:0:0:0:0:1')).toBe(true)
+    expect(matchesDomainPattern('10.0.0.1', '::ffff:10.0.0.1')).toBe(true)
+    expect(matchesDomainPattern('10.0.0.1', '[::ffff:10.0.0.1]')).toBe(true)
+    expect(matchesDomainPattern('127.0.0.1', '127.1')).toBe(true)
+    expect(matchesDomainPattern('127.0.0.1', '0x7f.0.0.1')).toBe(true)
+    expect(matchesDomainPattern('127.0.0.1', '0177.0.0.1')).toBe(true)
+    expect(matchesDomainPattern('fe80::1', 'fe80::1%en0')).toBe(true)
+  })
+
+  test('matchesDomainPattern refuses malformed port/userinfo/path patterns and zone-ID wildcard bypasses', () => {
+    expect(matchesDomainPattern('example.com', 'example.com:80')).toBe(false)
+    expect(matchesDomainPattern('example.com', 'example.com:0')).toBe(false)
+    expect(matchesDomainPattern('example.com', 'evil@example.com')).toBe(false)
+    expect(matchesDomainPattern('example.com', 'example.com/path')).toBe(false)
+    expect(matchesDomainPattern('::1', '[::1]junk')).toBe(false)
+    expect(
+      matchesDomainPattern('::ffff:1.2.3.4%x.allowed.com', '*.allowed.com'),
+    ).toBe(false)
+    expect(matchesDomainPattern('127.1', '*.0.0.1')).toBe(false)
+    expect(matchesDomainPattern('example.com', 'example.com%foo')).toBe(false)
+  })
+
+  test('matchesDomainPatternWithPort matches non-canonical IPv4 entries with and without port', () => {
+    expect(matchesDomainPatternWithPort('127.0.0.1', 443, '127.1')).toBe(true)
+    expect(
+      matchesDomainPatternWithPort('127.0.0.1', 443, '0x7f.0.0.1:443'),
+    ).toBe(true)
+    expect(
+      matchesDomainPatternWithPort('127.0.0.1', 80, '0x7f.0.0.1:443'),
+    ).toBe(false)
+    expect(matchesDomainPatternWithPort('127.0.0.1', 443, '0177.0.0.1')).toBe(
+      true,
+    )
+    expect(matchesDomainPatternWithPort('10.0.0.1', 80, '10.1:80')).toBe(true)
+  })
+
+  test('ipLiteralRules canonicalizes non-canonical IPv4 and IPv6 literals', () => {
+    expect(
+      ipLiteralRules([
+        '127.1',
+        '0x7f.0.0.1:443',
+        '0177.0.0.1',
+        '[2001:0db8::0001]:8443',
+        '[::ffff:10.0.0.1]',
+      ]),
+    ).toEqual([
+      { range: '127.0.0.1', port: undefined },
+      { range: '127.0.0.1', port: 443 },
+      { range: '127.0.0.1', port: undefined },
+      { range: '2001:db8::1', port: 8443 },
+      { range: '10.0.0.1', port: undefined },
+    ])
+  })
+
+  test('isInjectHostCoveredByAllowedDomains handles equivalent IPv6 and IPv4 spellings', () => {
+    expect(
+      isInjectHostCoveredByAllowedDomains('2001:0db8::0001', [
+        '[2001:0db8::0001]',
+      ]),
+    ).toBe(true)
+    expect(
+      isInjectHostCoveredByAllowedDomains('2001:0db8::0001', ['[2001:db8::1]']),
+    ).toBe(true)
+    expect(
+      isInjectHostCoveredByAllowedDomains('::ffff:10.0.0.1', ['10.0.0.1']),
+    ).toBe(true)
+    expect(isInjectHostCoveredByAllowedDomains('127.1', ['127.0.0.1'])).toBe(
+      true,
     )
   })
 })

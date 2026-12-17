@@ -527,10 +527,13 @@ export function isValidHost(h: string): boolean {
 export function canonicalizeHost(h: string): string | undefined {
   try {
     const bare = stripBrackets(h)
+    if (!bare || /[/\\@?#]/.test(bare)) return undefined
+    const ipv6 = isIP(bare) === 6
+    if (!ipv6 && /[:[\]]/.test(bare)) return undefined
     // WHATWG URL rejects zone IDs and most garbage; it normalizes inet_aton
     // forms and IPv6 compression. It does NOT strip trailing dots or IPv6
     // brackets from the output, so we do that ourselves.
-    const bracketed = isIP(bare) === 6 ? `[${bare}]` : bare
+    const bracketed = ipv6 ? `[${bare}]` : bare
     const out = stripBrackets(new URL(`http://${bracketed}/`).hostname)
     // An IPv4-mapped literal connects to that IPv4 address, so it is spelled
     // as one: allow/deny entries and requests then compare equal.
