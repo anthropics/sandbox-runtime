@@ -84,8 +84,8 @@ applied.
 - **The client is told of a refusal.** The response quotes the parent's
   status line, in its own and in its body.
 - **On Bun it needs 1.4.4 or later**, which for a compiled executable is the
-  Bun that built it. Under an older 1.4, requests that share a connection can
-  fail, and a slow client's download is held in memory.
+  Bun that built it. Under an older one the proxy refuses to start with this
+  flag, with exit code 2.
 
 ## Decider protocol, version 1
 
@@ -255,7 +255,8 @@ id arrives in time. Everything else refuses it.
 After a refusal it generates itself the proxy closes the client connection
 once the response is written, although that response still carries
 `Connection: keep-alive`. A client should not reuse the connection after a
-response with `X-Deny-Reason`, though it may stay open after a `parent_` code.
+response with `X-Deny-Reason`, though it may stay open after a refusal by the
+parent proxy: a `parent_` code, or a `host_not_allowed` from its `403 unlisted`.
 
 In proxy-only mode, every refusal the proxy answers itself carries
 `X-Deny-Reason`:

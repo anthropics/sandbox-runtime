@@ -180,6 +180,11 @@ function parseParentTunnel(
   tokenFile: string | undefined,
 ): ParentTunnel | undefined {
   if (address === undefined && tokenFile === undefined) return undefined
+  const bun = process.versions.bun
+  if (bun && bun.localeCompare('1.4.4', 'en', { numeric: true }) < 0)
+    throw new Error(
+      `--parent-proxy needs Node, or Bun 1.4.4 or later (this is Bun ${bun})`,
+    )
   const url = address && URL.canParse(address) ? new URL(address) : undefined
   // The address isn't quoted, since a rejected one may hold a password.
   if (!url || !/^https?:$/.test(url.protocol) || url.href !== `${url.origin}/`)

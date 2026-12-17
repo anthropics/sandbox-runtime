@@ -108,6 +108,16 @@ export class ParentTunnelAgent extends Agent {
         socket.on('data', () => setImmediate(failOnceRead))
         failOnceRead()
       })
+      // A parent that has stopped reading the upload would hold off 'close'.
+      // This is an error, so that an answer it cut short does not look whole.
+      tunnel.once('end', () => {
+        if (tunnel.writableLength > 0)
+          tunnel.destroy(
+            Object.assign(new Error('closed mid-request'), {
+              code: 'ECONNRESET',
+            }),
+          )
+      })
       tunnel.once('close', () => tunnel.errored || carrier.push(null))
     }, fail)
     // Without a close_notify, Bun would leave the ended socket in the pool.
@@ -158,13 +168,15 @@ async function openTunnel(
   const secure = url.protocol === 'https:'
   const host = stripBrackets(url.hostname)
   const port = Number(url.port) || (secure ? 443 : 80)
+  const readyEvent = secure ? 'secureConnect' : 'connect'
+  let reached = false
   try {
     signal.throwIfAborted()
     return await openConnectTunnel({
       destHost,
       destPort,
       authHeader: token && `Bearer ${token}`,
-      readyEvent: secure ? 'secureConnect' : 'connect',
+      readyEvent,
       // Called on the module object, as node:https does, so that a check an
       // embedder adds to tls.connect covers this hop too.
       dial: () =>
@@ -177,7 +189,9 @@ async function openTunnel(
                 ...(isIP(host) ? {} : { servername: host }),
               })
             : connect(port, host),
-        ).setNoDelay(),
+        )
+          .setNoDelay()
+          .once(readyEvent, () => (reached = true)),
     })
   } catch (err) {
     if (err instanceof ConnectRefusedError)
@@ -185,7 +199,12 @@ async function openTunnel(
         token ? err.statusLine.split(token).join('***') : err.statusLine,
         token !== undefined,
       )
-    const code = (err as NodeJS.ErrnoException).code ?? 'no answer'
+    const { code = 'no answer', message } = err as NodeJS.ErrnoException
+    if (reached && code === 'no answer')
+      throw new ParentTunnelError(
+        `the parent proxy did not open the tunnel (${message})`,
+        false,
+      )
     throw new ParentTunnelError(
       UNREACHABLE.test(code)
         ? `can't reach your company's proxy (${code}). Check your network or VPN`

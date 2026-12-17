@@ -204,6 +204,21 @@ async function fill(to: NodeJS.WritableStream, most: number): Promise<number> {
   return sent
 }
 
+test.skipIf(!BUN_TOO_OLD || process.platform === 'win32')(
+  'an older Bun refuses --parent-proxy',
+  () => {
+    const { status, stderr } = spawnSync(
+      PROGRAM!,
+      [...ARGS, '--parent-proxy', 'http://proxy.invalid'],
+      { stdio: ['ignore', 'ignore', 'pipe', 'pipe'], encoding: 'utf8' },
+    )
+    expect(status).toBe(2)
+    expect(stderr).toStartWith(
+      `srt proxy: --parent-proxy needs Node, or Bun 1.4.4 or later (this is Bun ${Bun.version})`,
+    )
+  },
+)
+
 describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
   'srt-proxy --parent-proxy',
   () => {
@@ -269,6 +284,26 @@ describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
       )
       expect(s.requests).toEqual([])
     })
+
+    test.each([
+      ['closes', (socket: Socket) => socket.end()],
+      ['floods', (socket: Socket) => socket.write('x'.repeat(MIB))],
+    ])(
+      'a parent that answers and then %s is not called unreachable',
+      async (_what, misbehave) => {
+        const s = await setup({ scheme: 'http' })
+        s.parent.removeAllListeners('connection')
+        s.parent.on('connection', (socket: Socket) => {
+          socket.on('error', () => {}).once('data', () => misbehave(socket))
+          cleanups.push(() => socket.destroy())
+        })
+        const reply = await s.send()
+        expect(reply).toMatch(
+          /^HTTP\/1.1 502 the parent proxy did not open the tunnel/,
+        )
+        expect(reply).not.toContain('VPN')
+      },
+    )
 
     test.each(['http', 'https'])(
       'an %s URL sent without a CONNECT is refused',
@@ -403,6 +438,50 @@ describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
         }
       },
       30_000,
+    )
+
+    test.each(['https', 'http'])(
+      'an answer cut short ends, though the %s parent has stopped reading the upload',
+      async scheme => {
+        const s = await setup({
+          scheme,
+          serve: async (_req, res) => {
+            s.tunnels.forEach(tunnel => tunnel.unpipe().pause())
+            // With no length, only the end of the answer says it is whole.
+            res.useChunkedEncodingByDefault = false
+            res.writeHead(413, { Connection: 'close' }).write('cut')
+            await sleep(200)
+            s.tunnels.forEach(tunnel => tunnel.end())
+          },
+        })
+        const client = await s.open()
+        const reply = readAll(client)
+        client.write(head('POST /', `Content-Length: ${64 * MIB}\r\n`))
+        client.write(Buffer.alloc(64 * MIB))
+        expect(await reply).toMatch(/^HTTP\/1.1 413[^]*cut\r\n$/)
+      },
+    )
+
+    test.each(['https', 'http'])(
+      'a whole answer of no stated length stays whole, though the %s parent has stopped reading the upload',
+      async scheme => {
+        const s = await setup({
+          scheme,
+          serve: async (_req, res) => {
+            s.tunnels.forEach(tunnel => tunnel.unpipe().pause())
+            res.useChunkedEncodingByDefault = false
+            res.writeHead(413, { Connection: 'close' })
+            res.end('whole', () => res.socket!.end())
+          },
+        })
+        const client = await s.open()
+        let reply = ''
+        client.on('data', (chunk: Buffer) => (reply += chunk.toString()))
+        client.write(head('POST /', `Content-Length: ${64 * MIB}\r\n`))
+        client.write(Buffer.alloc(64 * MIB))
+        await until(() => reply.endsWith('whole\r\n0\r\n\r\n'))
+        expect(reply).toStartWith('HTTP/1.1 413')
+      },
     )
 
     test('large bodies arrive whole in both directions', async () => {
