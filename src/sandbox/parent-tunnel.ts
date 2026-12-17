@@ -1,0 +1,222 @@
+/**
+ * srt-proxy's `--parent-proxy`: the upstream leg of a terminated connection,
+ * carried in a CONNECT tunnel through another proxy.
+ *
+ * The parent may enforce a policy of its own. So unlike the sandbox's
+ * `parentProxy` (parent-proxy.ts), no host bypasses it, and the client is
+ * told why it refused.
+ */
+
+import { readFile } from 'node:fs/promises'
+import { Agent, type AgentOptions, type RequestOptions } from 'node:https'
+import { connect, isIP, type Socket } from 'node:net'
+import { addAbortSignal, Duplex } from 'node:stream'
+import tls from 'node:tls'
+import { runsOnBun } from './emitted-connection.js'
+import {
+  ConnectRefusedError,
+  openConnectTunnel,
+  stripBrackets,
+} from './parent-proxy.js'
+
+export type ParentTunnel = {
+  /** The parent's `http:` or `https:` origin. */
+  url: URL
+  /** Holds a bearer token for the parent. Read for each tunnel, so the host can renew it. */
+  tokenFile?: string
+}
+
+/** A request failed on its way through the parent. The client is shown `message`. */
+export class ParentTunnelError extends Error {
+  constructor(
+    message: string,
+    /** Trying again won't help until a token or the parent's policy changes. */
+    readonly refused: boolean,
+    /** The parent said that the host isn't on its allowlist. */
+    readonly unlisted = false,
+  ) {
+    super(message)
+  }
+}
+
+/** Names a failure inside an open tunnel, such as an untrusted certificate, by its code alone. */
+export function asParentTunnelError(
+  err: NodeJS.ErrnoException,
+): ParentTunnelError {
+  if (err instanceof ParentTunnelError) return err
+  return new ParentTunnelError(
+    `the connection through the parent proxy failed (${err.code ?? 'no answer'})`,
+    false,
+  )
+}
+
+/** An agent whose every socket reaches its request's host through the parent. */
+export class ParentTunnelAgent extends Agent {
+  private readonly closed = new AbortController()
+
+  constructor(
+    private readonly parent: ParentTunnel,
+    options: AgentOptions,
+  ) {
+    super(options)
+  }
+
+  // A destroyed agent still opens a socket for a request in its queue.
+  override destroy(): void {
+    super.destroy()
+    this.closed.abort()
+  }
+
+  // The socket is returned before its tunnel is open. An agent doesn't count
+  // one that arrives by callback until then, so it would exceed maxSockets
+  // and miss destroy().
+  override createConnection(options: RequestOptions): Duplex {
+    const opening = openTunnel(
+      this.parent,
+      options.host!,
+      Number(options.port),
+      this.closed.signal,
+    )
+    const whenOpen = (use: (tunnel: Socket) => void): void =>
+      void opening.then(use, () => {})
+    // Write errors are left to the tunnel's 'error' listener below.
+    const carrier = new Duplex({
+      read: () => whenOpen(tunnel => tunnel.resume()),
+      write: (chunk: Buffer, _encoding, done) =>
+        whenOpen(tunnel => tunnel.write(chunk, () => done())),
+      final: done => whenOpen(tunnel => tunnel.end(() => done())),
+    })
+    const socket = super.createConnection({
+      ...options,
+      socket: carrier,
+    } as RequestOptions)!
+    if (runsOnBun()) holdWritesUntilDrained(socket, carrier)
+    const fail = (err: Error): void => void socket.destroy(err)
+    carrier.on('error', fail)
+    opening.then(tunnel => {
+      tunnel.setKeepAlive(true, 1000)
+      holdWriteErrorUntilRead(tunnel)
+      tunnel.on('data', (chunk: Buffer) => {
+        if (!carrier.push(chunk)) tunnel.pause()
+      })
+      // Answering a close_notify fails if the parent has closed already. That
+      // must not discard what a slow client has yet to read.
+      tunnel.on('error', err => {
+        const failOnceRead = (): void => {
+          if (socket.readableLength + carrier.readableLength === 0) fail(err)
+        }
+        socket.on('data', () => setImmediate(failOnceRead))
+        failOnceRead()
+      })
+      tunnel.once('close', () => tunnel.errored || carrier.push(null))
+    }, fail)
+    // Without a close_notify, Bun would leave the ended socket in the pool.
+    socket.once('end', () => setImmediate(() => socket.destroy()))
+    socket.once('close', () => whenOpen(tunnel => tunnel.destroy()))
+    return socket
+  }
+}
+
+/**
+ * Bun's TLS over a stream calls a write done however full that stream is, so
+ * a slow parent would make the proxy hold a whole upload.
+ */
+function holdWritesUntilDrained(socket: Duplex, carrier: Duplex): void {
+  const write = socket._write.bind(socket)
+  socket._writev = undefined
+  socket._write = (chunk, encoding, done) =>
+    write(chunk, encoding, err => {
+      if (err || !carrier.writableNeedDrain) done(err)
+      else carrier.once('drain', done)
+    })
+}
+
+/**
+ * A failed write closes a socket with its input unread. That would lose the
+ * answer of an upstream that refuses an upload and hangs up.
+ */
+function holdWriteErrorUntilRead(tunnel: Socket): void {
+  const write = tunnel._write.bind(tunnel)
+  tunnel._write = (chunk, encoding, done) =>
+    write(chunk, encoding, err => {
+      if (!err || !tunnel.readable) done(err)
+      else tunnel.prependOnceListener('end', () => done(err))
+    })
+}
+
+/** Network failures, as opposed to those of TLS, which a VPN wouldn't fix. */
+const UNREACHABLE =
+  /^(no answer|ECONN\w+|E(HOST|NET)\w+|ENOTFOUND|EAI_AGAIN|ESERVFAIL|ETIMED?OUT)$/
+
+async function openTunnel(
+  { url, tokenFile }: ParentTunnel,
+  destHost: string,
+  destPort: number,
+  signal: AbortSignal,
+): Promise<Socket> {
+  const token = tokenFile === undefined ? undefined : await readToken(tokenFile)
+  const secure = url.protocol === 'https:'
+  const host = stripBrackets(url.hostname)
+  const port = Number(url.port) || (secure ? 443 : 80)
+  try {
+    signal.throwIfAborted()
+    return await openConnectTunnel({
+      destHost,
+      destPort,
+      authHeader: token && `Bearer ${token}`,
+      readyEvent: secure ? 'secureConnect' : 'connect',
+      // Called on the module object, as node:https does, so that a check an
+      // embedder adds to tls.connect covers this hop too.
+      dial: () =>
+        addAbortSignal(
+          signal,
+          secure
+            ? tls.connect({
+                host,
+                port,
+                ...(isIP(host) ? {} : { servername: host }),
+              })
+            : connect(port, host),
+        ).setNoDelay(),
+    })
+  } catch (err) {
+    if (err instanceof ConnectRefusedError)
+      throw refusal(
+        token ? err.statusLine.split(token).join('***') : err.statusLine,
+      )
+    const code = (err as NodeJS.ErrnoException).code ?? 'no answer'
+    throw new ParentTunnelError(
+      UNREACHABLE.test(code)
+        ? `can't reach your company's proxy (${code}). Check your network or VPN`
+        : `could not connect to the parent proxy (${code})`,
+      false,
+    )
+  }
+}
+
+function refusal(statusLine: string): ParentTunnelError {
+  const status = /^HTTP\/1\.[01] ([ -~]{3,300})/.exec(statusLine)?.[1]
+  if (status?.startsWith('407'))
+    return new ParentTunnelError(
+      `the parent proxy refused this machine's proxy token (${status}). Signing in to the site won't help: ask whoever runs that proxy for a new token`,
+      true,
+    )
+  const text = `the parent proxy refused the connection (${status ?? 'not HTTP'})`
+  return status?.startsWith('403')
+    ? new ParentTunnelError(
+        `${text}. Signing in to the site won't help`,
+        true,
+        /^403 unlisted\b/.test(status),
+      )
+    : new ParentTunnelError(text, false)
+}
+
+async function readToken(path: string): Promise<string> {
+  const token = (await readFile(path, 'latin1').catch(() => '')).trim()
+  if (!/^[!-~]+$/.test(token))
+    throw new ParentTunnelError(
+      "the parent proxy's token file is unreadable or does not hold one token",
+      false,
+    )
+  return token
+}

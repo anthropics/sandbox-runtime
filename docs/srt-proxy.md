@@ -26,6 +26,8 @@ inherited file descriptors:
 | `--plaintext-header-set`                  | Let allow verdicts set headers on plain-HTTP requests. Off by default, so that a credential never travels in cleartext.                                                                                                                                                                                                                                                                  |
 | `--listen <host:port>`                    | Bind a loopback address (`127.0.0.0/8`, `[::1]` or `localhost`) instead of `--listen-fd` (development and tests). Any other address, including an empty host (`:PORT`), is refused at start-up unless `--listen-any-interface` is also given; the listener has no authentication, so with that flag anything that can reach the port can use the proxy, and a warning says so on stderr. |
 | `--listen-any-interface`                  | Let `--listen` bind a non-loopback address. No effect on `--listen-fd`: the host owns that socket.                                                                                                                                                                                                                                                                                       |
+| `--parent-proxy <url>`                    | Send every allowed request through this `http://` or `https://` proxy, and none directly. See [Behind another proxy](#behind-another-proxy).                                                                                                                                                                                                                                             |
+| `--parent-proxy-token-file <path>`        | A file that holds a bearer token for that proxy, which must then be `https://` or on loopback.                                                                                                                                                                                                                                                                                           |
 | `--debug`                                 | Log to stderr.                                                                                                                                                                                                                                                                                                                                                                           |
 | `--version`                               | Print one line on stdout, `srt-proxy <version>` (the package version, such as `1.2.3`), and exit 0. Given anywhere on the command line, it is all that happens: no other flag is read or checked, no descriptor is opened and nothing is bound. (`srt proxy --version` is answered by `srt` itself, with the version alone.)                                                             |
 
@@ -63,6 +65,24 @@ size, to stderr every N milliseconds, for hosts that cannot read another
 process's memory use.
 
 The proxy refuses `TRACE` and `TRACK` requests itself with `405` (deny code `method_refused`), on plain HTTP and inside a terminated tunnel, without asking the decider: their response echoes the request, which would return a decider-supplied credential to the client. In practice a `TRACK` request does not get that far: the HTTP parser of Node and of Bun 1.4 rejects it as an unknown method and answers `400` with no deny code before any proxy code runs (under Bun 1.3 the connection is closed without an answer), so the `405` is what a `TRACE` gets, and what a `TRACK` would get on a runtime whose parser let it through. A `need_body` for a `GET`, `HEAD` or `OPTIONS` request that carries a body (a non-zero `Content-Length`, or any chunked content) is refused with `403` (deny code `bodyless_method_body`) and nothing is sent upstream: those methods are judged without their body, so the proxy will not show the decider an empty one and then forward the real one.
+
+### Behind another proxy
+
+With `--parent-proxy`, each allowed request leaves in a CONNECT tunnel
+through that proxy, after the decider's header edits and credential are
+applied.
+
+- **Nothing goes around it.** There is no fallback when the parent is down,
+  `NO_PROXY` is ignored, and plain HTTP is refused.
+- **The parent must block private addresses.** It is given the host's name,
+  which srt-proxy does not resolve or check.
+- **Certificates are verified on both hops.** `NODE_EXTRA_CA_CERTS` must hold
+  any private authority that the parent uses, for its listener or to decrypt
+  traffic. A parent that decrypts sees the decider's credentials.
+- **The token can be renewed.** Its file is read for each tunnel, and it is
+  sent only to the parent, as `Proxy-Authorization: Bearer`.
+- **The client is told of a refusal.** The response quotes the parent's
+  status line, in its own and in its body.
 
 ## Decider protocol, version 1
 
@@ -232,14 +252,14 @@ id arrives in time. Everything else refuses it.
 After a refusal it generates itself the proxy closes the client connection
 once the response is written, although that response still carries
 `Connection: keep-alive`. A client should not reuse the connection after a
-response with `X-Deny-Reason`.
+response with `X-Deny-Reason`, though it may stay open after a `parent_` code.
 
 In proxy-only mode, every refusal the proxy answers itself carries
 `X-Deny-Reason`:
 
 | Code                   | Status        | When                                                                                                                               |
 | ---------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `host_not_allowed`     | 403           | A CONNECT or request to a host outside the decider's lists.                                                                        |
+| `host_not_allowed`     | 403           | A CONNECT or request to a host outside the decider's lists, or one that the parent proxy answered with `403 unlisted`.             |
 | `decider`              | the decider's | The decider denied the request.                                                                                                    |
 | `decider_unavailable`  | 503           | No verdict in time, or the decider is gone.                                                                                        |
 | `bad_request`          | 400           | A request the decider cannot be asked about, a malformed request target, an HTTP/1.1 request without Host, or a head past 2 MiB.   |
@@ -248,6 +268,9 @@ In proxy-only mode, every refusal the proxy answers itself carries
 | `plaintext_header_set` | 403           | The decider allowed a plain-HTTP request with header sets and `--plaintext-header-set` is off.                                     |
 | `bodyless_method_body` | 403           | The decider asked for the body of a `GET`, `HEAD` or `OPTIONS` request that has one.                                               |
 | `address_not_allowed`  | 403           | The target resolves only to addresses the proxy may not dial.                                                                      |
+| `parent_refused`       | 403           | The parent proxy answered the CONNECT with 407 or any other 403.                                                                   |
+| `parent_unavailable`   | 502           | The tunnel did not open for another reason, or failed before a response. The request may have been sent.                           |
+| `tunnel_required`      | 403           | With `--parent-proxy`, a request sent without a CONNECT.                                                                           |
 | `too_many_tunnels`     | 503           | More TLS-terminated tunnels than the limit are open.                                                                               |
 | `method_refused`       | 405           | A `TRACE` or `TRACK` request, on plain HTTP or inside a terminated tunnel. The decider is not asked.                               |
 
@@ -269,6 +292,7 @@ query and no connection. Before dialling an allowed hostname, the proxy
 resolves it once and drops loopback, link-local, metadata, this host's own
 addresses and the private ranges (`10/8`, `172.16/12`, `192.168/16`,
 `100.64/10`, `fc00::/7`). It then dials the address that passed the check.
+With `--parent-proxy`, that check is the parent's.
 
 ### What the client cannot do
 
