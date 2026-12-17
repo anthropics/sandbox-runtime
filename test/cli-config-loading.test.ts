@@ -42,8 +42,9 @@ describe('loadConfig', () => {
     expect(loadConfig(configPath)).toEqual({ kind: 'empty' })
   })
 
-  it('should report invalid for invalid JSON', () => {
-    fs.writeFileSync(configPath, '{ invalid json }')
+  it('should report invalid for invalid JSON without echoing file contents', () => {
+    const marker = 'DEMO_SECRET'
+    fs.writeFileSync(configPath, `{"k":${marker}}`)
 
     const result = loadConfig(configPath)
 
@@ -51,6 +52,7 @@ describe('loadConfig', () => {
     expect(result.kind === 'invalid' && result.reason).toContain(
       'is not valid JSON',
     )
+    expect(result.kind === 'invalid' && result.reason).not.toContain(marker)
   })
 
   it('should report invalid and name the failing keys for a schema mismatch', () => {
@@ -63,6 +65,39 @@ describe('loadConfig', () => {
     expect(result.kind === 'invalid' && result.reason).toContain(
       'network.allowedDomains',
     )
+  })
+
+  it('should not echo invalid enum or extract regex values in schema diagnostics', () => {
+    const enumMarker = 'SECRET_ENUM_VALUE'
+    const regexMarker = 'SECRET_REGEX_VALUE'
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        network: { allowedDomains: [], deniedDomains: [] },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+        credentials: {
+          files: [
+            {
+              path: '/tmp/creds.txt',
+              mode: enumMarker,
+              extract: `token=(${regexMarker}`,
+            },
+          ],
+        },
+      }),
+    )
+
+    const result = loadConfig(configPath)
+
+    expect(result.kind).toBe('invalid')
+    expect(result.kind === 'invalid' && result.reason).toContain(
+      'credentials.files.0.mode',
+    )
+    expect(result.kind === 'invalid' && result.reason).toContain(
+      'credentials.files.0.extract',
+    )
+    expect(result.kind === 'invalid' && result.reason).not.toContain(enumMarker)
+    expect(result.kind === 'invalid' && result.reason).not.toContain(regexMarker)
   })
 
   it('should return valid config for valid file', () => {
