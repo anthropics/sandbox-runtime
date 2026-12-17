@@ -158,6 +158,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
       parentTunnel: parseParentTunnel(
         o.parentProxy as string | undefined,
         o.parentProxyTokenFile as string | undefined,
+        typeof o.caFd === 'number',
       ),
       onClosed: why => {
         console.error(`srt proxy: stopped (${why})`)
@@ -178,6 +179,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
 function parseParentTunnel(
   address: string | undefined,
   tokenFile: string | undefined,
+  terminatesTls: boolean,
 ): ParentTunnel | undefined {
   if (address === undefined && tokenFile === undefined) return undefined
   const bun = process.versions.bun
@@ -198,6 +200,10 @@ function parseParentTunnel(
   )
     throw new Error(
       '--parent-proxy-token-file needs an https or loopback --parent-proxy, so that the token is not sent in cleartext',
+    )
+  if (!terminatesTls)
+    throw new Error(
+      '--parent-proxy needs --ca-fd, since only requests in a terminated tunnel go through the parent',
     )
   return { url, tokenFile }
 }

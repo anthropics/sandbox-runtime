@@ -83,6 +83,10 @@ applied.
   sent only to the parent, as `Proxy-Authorization: Bearer`.
 - **The client is told of a refusal.** The response quotes the parent's
   status line, in its own and in its body.
+- **A silent host is given up on.** A request gets a 502 when its host takes
+  over 30 seconds for the TLS handshake in an open tunnel.
+- **It needs `--ca-fd`.** Without it, every request would be refused, so the
+  proxy does not start.
 - **On Bun it needs 1.4.4 or later**, which for a compiled executable is the
   Bun that built it. Under an older one the proxy refuses to start with this
   flag, with exit code 2.

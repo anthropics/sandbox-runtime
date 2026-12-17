@@ -101,6 +101,7 @@ async function setup({
   parentIdentity = identity(trusted, 'localhost'),
   upstreamIdentity = identity(trusted, HOST),
   serve = ((req, res) => res.end(`<${req.url}>`)) as RequestListener,
+  url = '',
 } = {}) {
   const requests: IncomingHttpHeaders[] = []
   const upstreamPort = await listen(
@@ -128,7 +129,7 @@ async function setup({
     scheme === 'https'
       ? tls.createServer(parentIdentity, accept)
       : createServer(accept)
-  const url = `${scheme}://localhost:${await listen(parent)}`
+  url ||= `${scheme}://localhost:${await listen(parent)}`
 
   writeFileSync(tokenFile, 'first-token\n')
   const caFd = openSync(join(dir, 'session.pem'), 'r')
@@ -287,6 +288,7 @@ describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
 
     test.each([
       ['closes', (socket: Socket) => socket.end()],
+      ['resets', (socket: Socket) => socket.resetAndDestroy()],
       ['floods', (socket: Socket) => socket.write('x'.repeat(MIB))],
     ])(
       'a parent that answers and then %s is not called unreachable',
@@ -304,6 +306,40 @@ describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
         expect(reply).not.toContain('VPN')
       },
     )
+
+    test('an https parent that resets before its handshake is not called unreachable', async () => {
+      const server = createServer(socket => {
+        socket
+          .on('error', () => {})
+          .once('data', () => socket.resetAndDestroy())
+      })
+      const s = await setup({
+        url: `https://localhost:${await listen(server)}`,
+      })
+      const reply = await s.send()
+      expect(reply).toMatch(
+        /^HTTP\/1.1 502 the parent proxy did not open the tunnel \(ECONNRESET\)/,
+      )
+    })
+
+    test('a request ends when nothing answers through its open tunnel', async () => {
+      const s = await setup({ scheme: 'http' })
+      let closed = false
+      s.parent.removeAllListeners('connection')
+      s.parent.on('connection', (socket: Socket) => {
+        socket.on('error', () => {}).once('close', () => (closed = true))
+        socket.once('data', () => {
+          socket.write('HTTP/1.1 200 OK\r\n\r\n')
+          socket.resume()
+        })
+      })
+      const reply = await s.send()
+      expect(reply).toMatch(
+        /^HTTP\/1.1 502 api.invalid did not answer through the parent proxy within 30 seconds/,
+      )
+      expect(reply).toContain('parent_unavailable')
+      await until(() => closed)
+    }, 45_000)
 
     test.each(['http', 'https'])(
       'an %s URL sent without a CONNECT is refused',
@@ -529,21 +565,26 @@ describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
       expect(await sent).toBeLessThan(128 * MIB)
     }, 30_000)
 
+    const ADDRESS = '--parent-proxy needs http://<host:port> or https://'
     test.each([
-      '--parent-proxy=',
-      '--parent-proxy proxy.invalid:3128',
-      '--parent-proxy https://ana:hunter2@proxy.invalid',
-      '--parent-proxy https://proxy.invalid/path',
-      '--parent-proxy http://proxy.invalid --parent-proxy-token-file token',
-      '--parent-proxy-token-file token',
-    ])('%s stops the start', flags => {
+      ['--parent-proxy=', ADDRESS],
+      ['--parent-proxy proxy.invalid:3128', ADDRESS],
+      ['--parent-proxy https://ana:hunter2@proxy.invalid', ADDRESS],
+      ['--parent-proxy https://proxy.invalid/path', ADDRESS],
+      ['--parent-proxy-token-file token', ADDRESS],
+      [
+        '--parent-proxy http://proxy.invalid --parent-proxy-token-file token',
+        '--parent-proxy-token-file needs an https or loopback',
+      ],
+      ['--parent-proxy https://proxy.invalid', '--parent-proxy needs --ca-fd'],
+    ])('%s stops the start', (flags, reason) => {
       const { status, stderr } = spawnSync(
         PROGRAM!,
         [...ARGS, ...flags.split(' ')],
         { stdio: ['ignore', 'ignore', 'pipe', 'pipe'], encoding: 'utf8' },
       )
       expect(status).toBe(2)
-      expect(stderr).toStartWith('srt proxy: --parent-proxy')
+      expect(stderr).toStartWith(`srt proxy: ${reason}`)
       expect(stderr).not.toContain('hunter2')
     })
   },

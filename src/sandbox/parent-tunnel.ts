@@ -50,6 +50,9 @@ export function asParentTunnelError(
   )
 }
 
+/** How long a host may take over its TLS handshake once its tunnel is open. */
+const HANDSHAKE_TIMEOUT_MS = 30_000
+
 /** An agent whose every socket reaches its request's host through the parent. */
 export class ParentTunnelAgent extends Agent {
   private readonly closed = new AbortController()
@@ -94,6 +97,19 @@ export class ParentTunnelAgent extends Agent {
     const fail = (err: Error): void => void socket.destroy(err)
     carrier.on('error', fail)
     opening.then(tunnel => {
+      // The CONNECT's own time limit ended with the parent's 200.
+      const overdue = setTimeout(
+        () =>
+          fail(
+            new ParentTunnelError(
+              `${options.host} did not answer through the parent proxy within ${HANDSHAKE_TIMEOUT_MS / 1000} seconds`,
+              false,
+            ),
+          ),
+        HANDSHAKE_TIMEOUT_MS,
+      )
+      for (const settled of ['secureConnect', 'close'])
+        socket.once(settled, () => clearTimeout(overdue))
       tunnel.setKeepAlive(true, 1000)
       holdWriteErrorUntilRead(tunnel)
       tunnel.on('data', (chunk: Buffer) => {
@@ -156,7 +172,7 @@ function holdWriteErrorUntilRead(tunnel: Socket): void {
 
 /** Network failures, as opposed to those of TLS, which a VPN wouldn't fix. */
 const UNREACHABLE =
-  /^(no answer|ECONN\w+|E(HOST|NET)\w+|ENOTFOUND|EAI_AGAIN|ESERVFAIL|ETIMED?OUT)$/
+  /^(ECONN\w+|EPIPE|E(HOST|NET)\w+|ENOTFOUND|EAI_AGAIN|ESERVFAIL|ETIMED?OUT)$/
 
 async function openTunnel(
   { url, tokenFile }: ParentTunnel,
@@ -168,7 +184,6 @@ async function openTunnel(
   const secure = url.protocol === 'https:'
   const host = stripBrackets(url.hostname)
   const port = Number(url.port) || (secure ? 443 : 80)
-  const readyEvent = secure ? 'secureConnect' : 'connect'
   let reached = false
   try {
     signal.throwIfAborted()
@@ -176,7 +191,7 @@ async function openTunnel(
       destHost,
       destPort,
       authHeader: token && `Bearer ${token}`,
-      readyEvent,
+      readyEvent: secure ? 'secureConnect' : 'connect',
       // Called on the module object, as node:https does, so that a check an
       // embedder adds to tls.connect covers this hop too.
       dial: () =>
@@ -191,7 +206,7 @@ async function openTunnel(
             : connect(port, host),
         )
           .setNoDelay()
-          .once(readyEvent, () => (reached = true)),
+          .once('connect', () => (reached = true)),
     })
   } catch (err) {
     if (err instanceof ConnectRefusedError)
@@ -199,16 +214,16 @@ async function openTunnel(
         token ? err.statusLine.split(token).join('***') : err.statusLine,
         token !== undefined,
       )
-    const { code = 'no answer', message } = err as NodeJS.ErrnoException
-    if (reached && code === 'no answer')
+    const { code, message } = err as NodeJS.ErrnoException
+    if (code !== undefined && !UNREACHABLE.test(code))
       throw new ParentTunnelError(
-        `the parent proxy did not open the tunnel (${message})`,
+        `could not connect to the parent proxy (${code})`,
         false,
       )
     throw new ParentTunnelError(
-      UNREACHABLE.test(code)
-        ? `can't reach your company's proxy (${code}). Check your network or VPN`
-        : `could not connect to the parent proxy (${code})`,
+      reached
+        ? `the parent proxy did not open the tunnel (${code ?? message})`
+        : `can't reach your company's proxy (${code ?? 'no answer'}). Check your network or VPN`,
       false,
     )
   }

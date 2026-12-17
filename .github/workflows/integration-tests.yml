@@ -563,6 +563,12 @@ jobs:
           test "$(bun --version)" = 1.4.4
           bun test test/proxy-cli-parent.test.ts
 
+      - name: Run the --parent-proxy tests against the Node build
+        if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
+        run: |
+          npm run build:srt-proxy-node
+          SRT_TEST_PROXY="node dist/srt-proxy.mjs" bun test test/proxy-cli-parent.test.ts
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
