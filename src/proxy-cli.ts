@@ -7,7 +7,6 @@
  */
 import pkg from '../package.json' with { type: 'json' }
 import { Command } from 'commander'
-import { stat } from 'node:fs/promises'
 import { isIPv4, isIPv6 } from 'node:net'
 import { stripBrackets } from './sandbox/parent-proxy.js'
 import { type ParentTunnel, readToken } from './sandbox/parent-tunnel.js'
@@ -77,7 +76,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
     )
     .option(
       '--parent-proxy-token-file <path>',
-      'read a bearer token for --parent-proxy from this file, for each connection',
+      'read a bearer token for --parent-proxy from this regular file, for each connection',
     )
     .option('-d, --debug', 'enable debug logging')
     .option(
@@ -213,9 +212,6 @@ function parseParentTunnel(
 /** Only a warning, since the host may write the file later. */
 async function warnOfBadTokenFile(path: string | undefined): Promise<void> {
   if (path === undefined) return
-  // Reading a pipe would use up its token.
-  const file = await stat(path).catch(() => undefined)
-  if (file?.isFIFO()) return
   // The path isn't quoted, since a host may pass the token itself by mistake.
   await readToken(path).catch((err: Error) =>
     console.error(`srt proxy: warning: ${err.message}`),

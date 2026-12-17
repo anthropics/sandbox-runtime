@@ -27,7 +27,7 @@ inherited file descriptors:
 | `--listen <host:port>`                    | Bind a loopback address (`127.0.0.0/8`, `[::1]` or `localhost`) instead of `--listen-fd` (development and tests). Any other address, including an empty host (`:PORT`), is refused at start-up unless `--listen-any-interface` is also given; the listener has no authentication, so with that flag anything that can reach the port can use the proxy, and a warning says so on stderr. |
 | `--listen-any-interface`                  | Let `--listen` bind a non-loopback address. No effect on `--listen-fd`: the host owns that socket.                                                                                                                                                                                                                                                                                       |
 | `--parent-proxy <url>`                    | Send every allowed request through this `http://` or `https://` proxy, and none directly. See [Behind another proxy](#behind-another-proxy).                                                                                                                                                                                                                                             |
-| `--parent-proxy-token-file <path>`        | A file that holds a bearer token for that proxy, which must then be `https://` or on loopback.                                                                                                                                                                                                                                                                                           |
+| `--parent-proxy-token-file <path>`        | A regular file that holds a bearer token for that proxy, which must then be `https://` or on loopback.                                                                                                                                                                                                                                                                                   |
 | `--debug`                                 | Log to stderr.                                                                                                                                                                                                                                                                                                                                                                           |
 | `--version`                               | Print one line on stdout, `srt-proxy <version>` (the package version, such as `1.2.3`), and exit 0. Given anywhere on the command line, it is all that happens: no other flag is read or checked, no descriptor is opened and nothing is bound. (`srt proxy --version` is answered by `srt` itself, with the version alone.)                                                             |
 
@@ -79,10 +79,11 @@ applied.
 - **Certificates are verified on both hops.** `NODE_EXTRA_CA_CERTS` must hold
   any private authority that the parent uses, for its listener or to decrypt
   traffic. A parent that decrypts sees the decider's credentials.
-- **The token can be renewed.** Its file is read for each tunnel, and it is
-  sent only to the parent, as `Proxy-Authorization: Bearer`. A file that is
-  missing or malformed at start gets a warning on stderr, and requests fail
-  with a 502 until it holds a token.
+- **The token can be renewed.** It is read from its file for each tunnel, and
+  sent only to the parent, as `Proxy-Authorization: Bearer`. The file can't
+  be a pipe. Renew the token by renaming a new file over the old one, since a
+  request that reads a half-written file fails. A bad file at start gets a warning
+  on stderr, and requests fail with a 502 until it holds a token.
 - **The client is told of a refusal.** The response quotes the parent's
   status line, in its own and in its body.
 - **A silent host is given up on.** A request gets a 502 when its host takes

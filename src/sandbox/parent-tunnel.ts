@@ -7,7 +7,8 @@
  * told why it refused.
  */
 
-import { readFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { Agent, type AgentOptions, type RequestOptions } from 'node:https'
 import { connect, isIP, type Socket } from 'node:net'
 import { addAbortSignal, Duplex } from 'node:stream'
@@ -256,19 +257,23 @@ function refusal(statusLine: string, sentToken: boolean): ParentTunnelError {
 
 /** Rejects with what is wrong with the file. Never quotes what it holds. */
 export async function readToken(path: string): Promise<string> {
-  const text = await readFile(path, 'latin1').catch(
-    (err: NodeJS.ErrnoException) => {
-      throw new ParentTunnelError(
-        `the parent proxy's token file can't be read (${err.code})`,
-        false,
-      )
-    },
-  )
-  const token = text.trim()
-  if (!/^[!-~]+$/.test(token))
+  const bad = (problem: string): never => {
     throw new ParentTunnelError(
-      "the parent proxy's token file does not hold one token",
+      `the parent proxy's token file ${problem}`,
       false,
     )
-  return token
+  }
+  const unreadable = (err: NodeJS.ErrnoException): never =>
+    bad(`can't be read (${err.code})`)
+  // Opening or reading a pipe could otherwise wait forever. Windows has no such flag.
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)
+  const file = await open(path, flags).catch(unreadable)
+  try {
+    if (!(await file.stat()).isFile()) bad('is not a regular file')
+    const token = (await file.readFile('latin1').catch(unreadable)).trim()
+    if (!/^[!-~]+$/.test(token)) bad('does not hold one token')
+    return token
+  } finally {
+    await file.close()
+  }
 }

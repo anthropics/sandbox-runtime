@@ -284,15 +284,15 @@ describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
       expect((await s.send()) + s.stderr()).not.toContain('secret')
     })
 
-    test('a token in a pipe is left for the first request', async () => {
+    test('a pipe in place of the token file is refused, not waited on', async () => {
       const tokenPath = join(dir, 'pipe')
       spawnSync('mkfifo', [tokenPath])
       const s = await setup({ tokenPath })
-      expect(s.stderr()).not.toContain('warning')
-      const writer = spawn('sh', ['-c', 'echo piped-token > "$0"', tokenPath])
-      cleanups.push(() => writer.kill())
+      expect(s.stderr()).toMatch(/warning[^]*not a regular file[^]*serving/)
+      expect(await s.send()).toMatch(/^HTTP\/1.1 502 .*not a regular file/)
+      rmSync(tokenPath)
+      writeFileSync(tokenPath, 'late-token')
       expect(await s.send()).toStartWith('HTTP/1.1 200')
-      expect(s.connects[0]).toContain('Bearer piped-token\r\n')
     })
 
     test('a parent elsewhere that is unreachable gets advice on the network', async () => {
