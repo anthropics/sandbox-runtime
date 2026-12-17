@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { endianness, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { isLinux } from '../helpers/platform.js'
 
@@ -13,7 +13,7 @@ import { isLinux } from '../helpers/platform.js'
  * filter with one of its calls left out.
  */
 
-type Arch = 'x86_64' | 'aarch64'
+type Arch = 'x86_64' | 'aarch64' | 'powerpc64le'
 
 // The fifteen calls the filter answers itself, by their numbers. The old ones
 // have a number of their own on each architecture; every call added since
@@ -48,11 +48,24 @@ const REFUSED: Record<Arch, Record<string, number>> = {
     pivot_root: 41,
     ...SINCE_5_1,
   },
+  powerpc64le: {
+    clone: 120,
+    unshare: 282,
+    setns: 350,
+    mount: 21,
+    umount2: 52,
+    pivot_root: 203,
+    ...SINCE_5_1,
+  },
 }
 
-const NATIVE: Arch | undefined = ({ x64: 'x86_64', arm64: 'aarch64' } as const)[
-  process.arch as string
-]
+const NATIVE: Arch | undefined = (
+  {
+    x64: 'x86_64',
+    arm64: 'aarch64',
+    ...(endianness() === 'LE' ? { ppc64: 'powerpc64le' } : {}),
+  } as Record<string, Arch>
+)[process.arch]
 const OTHER: Arch = NATIVE === 'x86_64' ? 'aarch64' : 'x86_64'
 
 // Asked when the file is loaded, and leaves nothing behind: under a name

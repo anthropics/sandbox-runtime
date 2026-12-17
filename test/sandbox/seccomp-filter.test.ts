@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll } from 'bun:test'
 import { existsSync } from 'node:fs'
+import { endianness } from 'node:os'
 import { whichSync } from '../../src/utils/which.js'
 import { getApplySeccompBinaryPath } from '../../src/sandbox/generate-seccomp-filter.js'
 import {
@@ -7,6 +8,13 @@ import {
   checkLinuxDependencies,
 } from '../../src/sandbox/linux-sandbox-utils.js'
 import { isLinux } from '../helpers/platform.js'
+
+// The architectures apply-seccomp is built for. Node names 64-bit POWER
+// `ppc64` in either byte order; only little-endian POWER is supported.
+const archHasHelper =
+  process.arch === 'x64' ||
+  process.arch === 'arm64' ||
+  (process.arch === 'ppc64' && endianness() === 'LE')
 
 describe.if(isLinux)('Linux Sandbox Dependencies', () => {
   it('checkLinuxDependencies reports no errors with bwrap + socat + apply-seccomp', () => {
@@ -19,9 +27,8 @@ describe.if(isLinux)('Linux Sandbox Dependencies', () => {
 })
 
 describe.if(isLinux)('Apply Seccomp Binary', () => {
-  it('resolves the built apply-seccomp binary on x64/arm64', () => {
-    const arch = process.arch
-    if (arch !== 'x64' && arch !== 'arm64') {
+  it('resolves the built apply-seccomp binary on x64/arm64/ppc64le', () => {
+    if (!archHasHelper) {
       expect(getApplySeccompBinaryPath()).toBeNull()
       return
     }
@@ -34,8 +41,7 @@ describe.if(isLinux)('Apply Seccomp Binary', () => {
 
   it('prefers an explicit valid path over the default', () => {
     const real = getApplySeccompBinaryPath()
-    const arch = process.arch
-    if (arch !== 'x64' && arch !== 'arm64') {
+    if (!archHasHelper) {
       expect(real).toBeNull()
       return
     }
@@ -46,8 +52,7 @@ describe.if(isLinux)('Apply Seccomp Binary', () => {
 
   it('falls back to the default when an explicit path does not exist', () => {
     const result = getApplySeccompBinaryPath('/tmp/nonexistent-apply-seccomp')
-    const arch = process.arch
-    if (arch === 'x64' || arch === 'arm64') {
+    if (archHasHelper) {
       expect(result).toBeTruthy()
       expect(result).toContain('vendor/seccomp')
     } else {
