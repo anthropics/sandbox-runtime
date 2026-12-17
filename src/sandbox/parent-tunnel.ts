@@ -183,6 +183,7 @@ async function openTunnel(
     if (err instanceof ConnectRefusedError)
       throw refusal(
         token ? err.statusLine.split(token).join('***') : err.statusLine,
+        token !== undefined,
       )
     const code = (err as NodeJS.ErrnoException).code ?? 'no answer'
     throw new ParentTunnelError(
@@ -194,11 +195,13 @@ async function openTunnel(
   }
 }
 
-function refusal(statusLine: string): ParentTunnelError {
+function refusal(statusLine: string, sentToken: boolean): ParentTunnelError {
   const status = /^HTTP\/1\.[01] ([ -~]{3,300})/.exec(statusLine)?.[1]
   if (status?.startsWith('407'))
     return new ParentTunnelError(
-      `the parent proxy refused this machine's proxy token (${status}). Signing in to the site won't help: ask whoever runs that proxy for a new token`,
+      sentToken
+        ? `the parent proxy refused this machine's proxy token (${status}). Signing in to the site won't help: ask whoever runs that proxy for a new token`
+        : `the parent proxy asks for authentication (${status}), and srt-proxy has no token for it. Signing in to the site won't help: ask whoever runs srt-proxy`,
       true,
     )
   const text = `the parent proxy refused the connection (${status ?? 'not HTTP'})`

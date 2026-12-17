@@ -91,6 +91,7 @@ async function setup({
   scheme = 'https',
   answer = '200 OK',
   answerAfterMs = 0,
+  sendToken = true,
   parentIdentity = identity(trusted, 'localhost'),
   upstreamIdentity = identity(trusted, HOST),
   serve = ((req, res) => res.end(`<${req.url}>`)) as RequestListener,
@@ -133,8 +134,7 @@ async function setup({
       '4',
       '--parent-proxy',
       url,
-      '--parent-proxy-token-file',
-      tokenFile,
+      ...(sendToken ? ['--parent-proxy-token-file', tokenFile] : []),
     ],
     {
       stdio: ['ignore', 'ignore', 'pipe', 'pipe', caFd],
@@ -347,6 +347,14 @@ describe.skipIf(!SERVES_EMITTED_CONNECTIONS || process.platform === 'win32')(
       await sleep(500)
       client.write(head('GET /2'))
       expect(await reply).toContain('</2>')
+    })
+
+    test('a 407 with no token configured does not blame a token', async () => {
+      const s = await setup({ answer: '407 needs auth', sendToken: false })
+      const reply = await s.send()
+      expect(s.connects[0]).not.toContain('Proxy-Authorization')
+      expect(reply).toMatch(/^HTTP\/1.1 403 .*srt-proxy has no token/)
+      expect(reply).toContain('parent_refused')
     })
 
     test('a token that the parent echoes is masked', async () => {

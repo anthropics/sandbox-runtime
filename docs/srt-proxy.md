@@ -43,7 +43,7 @@ srt-proxy --lifeline-fd 3 --listen-fd 4 --decider-fd 5 --ca-fd 6 \
 `bunfig.toml`, `tsconfig.json` and `package.json` autoloading off), and
 `bun run build:srt-proxy-node` a single-file Node bundle. The proxy needs
 Node 22.12 or later (the package's `engines` floor), or Bun 1.4 or
-later: an older Bun cannot take a handed listening socket
+later (1.4.4 with `--parent-proxy`): an older Bun cannot take a handed listening socket
 and cannot terminate TLS in-process. Given `--ca-fd`, the proxy refuses to
 start there, with
 `srt proxy: tlsTerminate needs Node, or Bun 1.4 or later (this is Bun <version>)`
@@ -83,6 +83,9 @@ applied.
   sent only to the parent, as `Proxy-Authorization: Bearer`.
 - **The client is told of a refusal.** The response quotes the parent's
   status line, in its own and in its body.
+- **On Bun it needs 1.4.4 or later**, which for a compiled executable is the
+  Bun that built it. Under an older 1.4, requests that share a connection can
+  fail, and a slow client's download is held in memory.
 
 ## Decider protocol, version 1
 

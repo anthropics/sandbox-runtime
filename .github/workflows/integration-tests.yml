@@ -240,7 +240,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.2
+          bun-version: 1.4.4
 
       # The JVM proxy agent (vendor/java-proxy-agent) is built from source
       # here, like the seccomp helper; test/sandbox/java-proxy-agent.test.ts
@@ -742,7 +742,7 @@ jobs:
               # workarounds, so "whatever bun shipped this morning" is not
               # the runtime under test.
               apt-get install -y -qq bubblewrap socat ripgrep python3 curl ca-certificates unzip gcc libseccomp-dev libcap2-bin
-              curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
+              curl -fsSL https://bun.sh/install | bash -s bun-v1.4.4
               export PATH="/opt/node/bin:$HOME/.bun/bin:$PATH"
               node --version
               npm ci
