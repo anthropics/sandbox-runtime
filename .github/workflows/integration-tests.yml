@@ -240,7 +240,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.2
 
       # The JVM proxy agent (vendor/java-proxy-agent) is built from source
       # here, like the seccomp helper; test/sandbox/java-proxy-agent.test.ts
@@ -546,6 +546,23 @@ jobs:
         if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
         run: node test/utils/which-node-test.mjs
 
+      # srt-proxy's --parent-proxy needs Bun 1.4.4 (docs/srt-proxy.md), so its
+      # tests skip themselves in the runs above. The rest stays on 1.4.2,
+      # whose plain-HTTP listener hands the proxy request targets that 1.4.4
+      # refuses itself. These steps come last, since the second Bun replaces
+      # the first.
+      - name: Setup Bun 1.4.4
+        if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Run the --parent-proxy tests on Bun 1.4.4
+        if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
+        run: |
+          test "$(bun --version)" = 1.4.4
+          bun test test/proxy-cli-parent.test.ts
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -742,7 +759,7 @@ jobs:
               # workarounds, so "whatever bun shipped this morning" is not
               # the runtime under test.
               apt-get install -y -qq bubblewrap socat ripgrep python3 curl ca-certificates unzip gcc libseccomp-dev libcap2-bin
-              curl -fsSL https://bun.sh/install | bash -s bun-v1.4.4
+              curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
               export PATH="/opt/node/bin:$HOME/.bun/bin:$PATH"
               node --version
               npm ci

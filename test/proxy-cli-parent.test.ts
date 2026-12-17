@@ -30,7 +30,6 @@ import {
 } from '../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../src/sandbox/mitm-leaf.js'
 import { connectViaParentProxy } from '../src/sandbox/parent-proxy.js'
-import { SERVES_EMITTED_CONNECTIONS } from './helpers/emitted-connections.js'
 import { fakeDecider } from './helpers/fake-decider.js'
 
 // SRT_TEST_PROXY runs these against a build, such as "node dist/srt-proxy.mjs".
@@ -38,6 +37,13 @@ const [PROGRAM, ...ENTRY] = process.env.SRT_TEST_PROXY?.split(' ') ?? [
   process.execPath,
   new URL('../src/proxy-main.ts', import.meta.url).pathname,
 ]
+// The flag needs Bun 1.4.4 (docs/srt-proxy.md). CI runs this file on it apart.
+const BUN_TOO_OLD =
+  !process.env.SRT_TEST_PROXY && Bun.semver.order(Bun.version, '1.4.4') < 0
+if (BUN_TOO_OLD)
+  console.warn(
+    `--parent-proxy tests are skipped: they need Bun 1.4.4 or later, and this is Bun ${Bun.version}`,
+  )
 const ARGS = [...ENTRY, '--listen', '127.0.0.1:0', '--decider-fd', '3']
 // Never resolves, so a request that arrives went through the parent.
 const HOST = 'api.invalid'
@@ -198,7 +204,7 @@ async function fill(to: NodeJS.WritableStream, most: number): Promise<number> {
   return sent
 }
 
-describe.skipIf(!SERVES_EMITTED_CONNECTIONS || process.platform === 'win32')(
+describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
   'srt-proxy --parent-proxy',
   () => {
     test.each(['https', 'http'])(
