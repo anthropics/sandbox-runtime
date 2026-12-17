@@ -12,6 +12,7 @@ import { Agent, type AgentOptions, type RequestOptions } from 'node:https'
 import { connect, isIP, type Socket } from 'node:net'
 import { addAbortSignal, Duplex } from 'node:stream'
 import tls from 'node:tls'
+import { isLoopbackAddress, isLoopbackName } from './address.js'
 import { runsOnBun } from './emitted-connection.js'
 import {
   ConnectRefusedError,
@@ -220,9 +221,14 @@ async function openTunnel(
         `could not connect to the parent proxy (${code})`,
         false,
       )
+    if (reached)
+      throw new ParentTunnelError(
+        `the parent proxy did not open the tunnel (${code ?? message})`,
+        false,
+      )
     throw new ParentTunnelError(
-      reached
-        ? `the parent proxy did not open the tunnel (${code ?? message})`
+      isLoopbackName(host) || isLoopbackAddress(host)
+        ? `can't reach the parent proxy on the machine that runs srt-proxy (${code ?? 'no answer'}). Check that it is running`
         : `can't reach your company's proxy (${code ?? 'no answer'}). Check your network or VPN`,
       false,
     )
@@ -248,11 +254,20 @@ function refusal(statusLine: string, sentToken: boolean): ParentTunnelError {
     : new ParentTunnelError(text, false)
 }
 
-async function readToken(path: string): Promise<string> {
-  const token = (await readFile(path, 'latin1').catch(() => '')).trim()
+/** Rejects with what is wrong with the file. Never quotes what it holds. */
+export async function readToken(path: string): Promise<string> {
+  const text = await readFile(path, 'latin1').catch(
+    (err: NodeJS.ErrnoException) => {
+      throw new ParentTunnelError(
+        `the parent proxy's token file can't be read (${err.code})`,
+        false,
+      )
+    },
+  )
+  const token = text.trim()
   if (!/^[!-~]+$/.test(token))
     throw new ParentTunnelError(
-      "the parent proxy's token file is unreadable or does not hold one token",
+      "the parent proxy's token file does not hold one token",
       false,
     )
   return token

@@ -80,7 +80,9 @@ applied.
   any private authority that the parent uses, for its listener or to decrypt
   traffic. A parent that decrypts sees the decider's credentials.
 - **The token can be renewed.** Its file is read for each tunnel, and it is
-  sent only to the parent, as `Proxy-Authorization: Bearer`.
+  sent only to the parent, as `Proxy-Authorization: Bearer`. A file that is
+  missing or malformed at start gets a warning on stderr, and requests fail
+  with a 502 until it holds a token.
 - **The client is told of a refusal.** The response quotes the parent's
   status line, in its own and in its body.
 - **A silent host is given up on.** A request gets a 502 when its host takes
@@ -259,8 +261,8 @@ id arrives in time. Everything else refuses it.
 After a refusal it generates itself the proxy closes the client connection
 once the response is written, although that response still carries
 `Connection: keep-alive`. A client should not reuse the connection after a
-response with `X-Deny-Reason`, though it may stay open after a refusal by the
-parent proxy: a `parent_` code, or a `host_not_allowed` from its `403 unlisted`.
+response with `X-Deny-Reason`, though it may stay open after some of them,
+such as `tunnel_required` and the parent proxy's own refusals.
 
 In proxy-only mode, every refusal the proxy answers itself carries
 `X-Deny-Reason`:
@@ -278,7 +280,7 @@ In proxy-only mode, every refusal the proxy answers itself carries
 | `address_not_allowed`  | 403           | The target resolves only to addresses the proxy may not dial.                                                                      |
 | `parent_refused`       | 403           | The parent proxy answered the CONNECT with 407 or any other 403.                                                                   |
 | `parent_unavailable`   | 502           | The tunnel did not open for another reason, or failed before a response. The request may have been sent.                           |
-| `tunnel_required`      | 403           | With `--parent-proxy`, a request sent without a CONNECT.                                                                           |
+| `tunnel_required`      | 403           | With `--parent-proxy`, a request sent without a CONNECT, whatever its method.                                                      |
 | `too_many_tunnels`     | 503           | More TLS-terminated tunnels than the limit are open.                                                                               |
 | `method_refused`       | 405           | A `TRACE` or `TRACK` request, on plain HTTP or inside a terminated tunnel. The decider is not asked.                               |
 

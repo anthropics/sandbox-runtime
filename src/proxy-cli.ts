@@ -7,9 +7,10 @@
  */
 import pkg from '../package.json' with { type: 'json' }
 import { Command } from 'commander'
+import { stat } from 'node:fs/promises'
 import { isIPv4, isIPv6 } from 'node:net'
 import { stripBrackets } from './sandbox/parent-proxy.js'
-import type { ParentTunnel } from './sandbox/parent-tunnel.js'
+import { type ParentTunnel, readToken } from './sandbox/parent-tunnel.js'
 import {
   openFdStreams,
   readPemFromFd,
@@ -167,6 +168,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
     })
     process.once('SIGTERM', () => void p.close('SIGTERM'))
     await p.ready
+    await warnOfBadTokenFile(o.parentProxyTokenFile as string | undefined)
     const a = 'fd' in listen ? null : p.listener.address()
     console.error(
       `srt proxy: serving ${a && typeof a !== 'string' ? `${a.address}:${a.port}` : `fd ${(listen as { fd: number }).fd}`}`,
@@ -206,6 +208,18 @@ function parseParentTunnel(
       '--parent-proxy needs --ca-fd, since only requests in a terminated tunnel go through the parent',
     )
   return { url, tokenFile }
+}
+
+/** Only a warning, since the host may write the file later. */
+async function warnOfBadTokenFile(path: string | undefined): Promise<void> {
+  if (path === undefined) return
+  // Reading a pipe would use up its token.
+  const file = await stat(path).catch(() => undefined)
+  if (file?.isFIFO()) return
+  // The path isn't quoted, since a host may pass the token itself by mistake.
+  await readToken(path).catch((err: Error) =>
+    console.error(`srt proxy: warning: ${err.message}`),
+  )
 }
 
 /** Whether a `--listen` host can only be reached from this machine. */

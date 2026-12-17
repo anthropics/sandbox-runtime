@@ -98,6 +98,8 @@ async function setup({
   answer = '200 OK',
   answerAfterMs = 0,
   sendToken = true,
+  token = 'first-token\n' as string | null,
+  tokenPath = tokenFile,
   parentIdentity = identity(trusted, 'localhost'),
   upstreamIdentity = identity(trusted, HOST),
   serve = ((req, res) => res.end(`<${req.url}>`)) as RequestListener,
@@ -131,7 +133,8 @@ async function setup({
       : createServer(accept)
   url ||= `${scheme}://localhost:${await listen(parent)}`
 
-  writeFileSync(tokenFile, 'first-token\n')
+  if (token === null) rmSync(tokenFile, { force: true })
+  else writeFileSync(tokenFile, token)
   const caFd = openSync(join(dir, 'session.pem'), 'r')
   const child = spawn(
     PROGRAM!,
@@ -141,7 +144,7 @@ async function setup({
       '4',
       '--parent-proxy',
       url,
-      ...(sendToken ? ['--parent-proxy-token-file', tokenFile] : []),
+      ...(sendToken ? ['--parent-proxy-token-file', tokenPath] : []),
     ],
     {
       stdio: ['ignore', 'ignore', 'pipe', 'pipe', caFd],
@@ -189,6 +192,7 @@ async function setup({
     tunnels,
     requests,
     upstreamPort,
+    stderr: () => stderr,
   }
 }
 
@@ -256,6 +260,50 @@ describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
     })
 
     test.each([
+      [null, "can't be read (ENOENT)"],
+      ['two secrets', 'does not hold one token'],
+    ])(
+      'a token file that holds %p is warned about, and may be put right',
+      async (token, problem) => {
+        const s = await setup({ token })
+        expect(s.stderr()).toMatch(/warning[^]*serving/)
+        expect(s.stderr()).toContain(problem)
+        const reply = await s.send()
+        expect(reply).toStartWith('HTTP/1.1 502')
+        expect(reply).toContain(problem)
+        expect(reply + s.stderr()).not.toMatch(/secrets|srt-parent-/)
+        writeFileSync(tokenFile, 'late-token')
+        expect(await s.send()).toStartWith('HTTP/1.1 200')
+      },
+    )
+
+    test('a token given in place of a path is not quoted', async () => {
+      const tokenPath = 'secret'.repeat(1000)
+      const s = await setup({ tokenPath })
+      expect(s.stderr()).toMatch(/warning[^]*serving/)
+      expect((await s.send()) + s.stderr()).not.toContain('secret')
+    })
+
+    test('a token in a pipe is left for the first request', async () => {
+      const tokenPath = join(dir, 'pipe')
+      spawnSync('mkfifo', [tokenPath])
+      const s = await setup({ tokenPath })
+      expect(s.stderr()).not.toContain('warning')
+      const writer = spawn('sh', ['-c', 'echo piped-token > "$0"', tokenPath])
+      cleanups.push(() => writer.kill())
+      expect(await s.send()).toStartWith('HTTP/1.1 200')
+      expect(s.connects[0]).toContain('Bearer piped-token\r\n')
+    })
+
+    test('a parent elsewhere that is unreachable gets advice on the network', async () => {
+      const s = await setup({
+        url: 'http://parent.invalid:3128',
+        sendToken: false,
+      })
+      expect(await s.send()).toMatch(/^HTTP\/1.1 502 .*company's proxy.*VPN/)
+    }, 30_000)
+
+    test.each([
       ['403 suspended: ask the help desk', 403, 'parent_refused'],
       ['403 unlisted: ask the help desk', 403, 'host_not_allowed'],
       ['407 unauthenticated', 403, 'parent_refused'],
@@ -281,7 +329,7 @@ describe.skipIf(BUN_TOO_OLD || process.platform === 'win32')(
       const client = await s.open('127.0.0.1', s.upstreamPort)
       client.write(head('GET /').replace(HOST, `127.0.0.1:${s.upstreamPort}`))
       expect(await readAll(client)).toMatch(
-        /^HTTP\/1.1 502 .*ECONNREFUSED.*VPN/,
+        /^HTTP\/1.1 502 .*runs srt-proxy \(ECONNREFUSED\)/,
       )
       expect(s.requests).toEqual([])
     })
