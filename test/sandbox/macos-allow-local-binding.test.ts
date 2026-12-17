@@ -94,7 +94,10 @@ fd = os.open('/etc/hosts', os.O_RDONLY)
 print('SENDFILE', os.sendfile(cli.fileno(), fd, 0, 16))
 `
 
-// Outbound TCP connect over AF_INET6 to a documentation-range address.
+// connect() carries a peer. The no-peer allow must not open either one.
+const connectTCP4 = (addr: string, port: number) =>
+  `import socket; s = socket.socket(socket.AF_INET); s.settimeout(3); s.connect(('${addr}', ${port})); print('CONNECTED')`
+
 const connectTCP6 = (addr: string, port: number) =>
   `import socket; s = socket.socket(socket.AF_INET6); s.settimeout(3); s.connect(('${addr}', ${port})); print('CONNECTED')`
 
@@ -138,7 +141,13 @@ describe.if(isMacOS)('macOS Seatbelt sendfile (#860)', () => {
     }
   })
 
-  // #225 and #88 below cover IPv4 and UDP. This covers an IPv6 peer.
+  it('should still block outbound IPv4 to a non-loopback host', () => {
+    const result = runInSandbox(connectTCP4('1.1.1.1', 443), true)
+
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('Operation not permitted')
+  })
+
   it('should still block outbound IPv6 to a non-loopback host', () => {
     const result = runInSandbox(connectTCP6('2001:db8::1', 443), true)
 
