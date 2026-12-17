@@ -252,6 +252,8 @@ export function startProxyOnly(opts: ProxyOnlyOptions): ProxyOnly {
     closing = (async () => {
       await Promise.resolve()
       decider.close()
+      // The listener may still be binding. Closing the decider also settles a pending hello.
+      await ready.catch(() => {})
       // Stop accepting; give in-flight requests (including the denials a
       // dead decider just produced) a grace period to flush, then destroy.
       if (listener.listening) listener.close()
