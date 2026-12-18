@@ -1139,7 +1139,13 @@ function generateSandboxProfile({
           // their parent seems not to.
           '(allow signal (signal-number 0))',
         ]
-      : []),
+      : [
+          // (deny default) does not stop KERN_PROCARGS2. This deny does,
+          // including a process in this group. The allow below keeps
+          // same-sandbox processes readable (#811, #160). networkOnly
+          // starts from (allow default), where this deny does not hold.
+          '(deny process-info*)',
+        ]),
     '(allow process-info* (target same-sandbox))',
     '(allow signal (target same-sandbox))',
     '(allow mach-priv-task-port (target same-sandbox))',
