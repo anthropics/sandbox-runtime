@@ -1,14 +1,20 @@
 import { describe, it, expect } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { type AddressInfo, createServer } from 'node:net'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { type AddressInfo, createServer, type Server } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
 import { isMacOS } from '../helpers/platform.js'
+
+type WrapParams = Parameters<typeof wrapCommandWithSandboxMacOS>[0]
 
 function runInSandbox(
   pythonCode: string,
   allowLocalBinding: boolean,
   allowLocalPorts?: number[],
+  extra: Partial<WrapParams> = {},
 ): ReturnType<typeof spawnSync> {
   const command = `python3 -c "${pythonCode}"`
   const wrappedCommand = wrapCommandWithSandboxMacOS({
@@ -18,6 +24,7 @@ function runInSandbox(
     allowLocalPorts,
     readConfig: undefined,
     writeConfig: undefined,
+    ...extra,
   })
 
   return spawnSync(wrappedCommand, {
@@ -59,6 +66,118 @@ cli = socket.socket(); cli.settimeout(3)
 cli.connect(('127.0.0.1', port))
 print('IPC', cli.recv(2).decode())
 `
+
+// sendfile(2) of a regular file over a loopback connection between two
+// sockets in the same sandboxed process (#860). Go's net/http uses it for
+// file bodies. Seatbelt sees sendfile as network-outbound with no peer.
+const sendfileLoopback = (family: 'AF_INET' | 'AF_INET6', addr: string) => `
+import os, socket, threading
+srv = socket.socket(socket.${family})
+srv.bind(('${addr}', 0)); srv.listen(1)
+port = srv.getsockname()[1]
+def serve():
+    c, _ = srv.accept(); c.recv(64); c.close()
+threading.Thread(target=serve, daemon=True).start()
+cli = socket.socket(socket.${family}); cli.settimeout(3)
+cli.connect(('${addr}', port))
+fd = os.open('/etc/hosts', os.O_RDONLY)
+print('SENDFILE', os.sendfile(cli.fileno(), fd, 0, 16))
+`
+
+// sendfile over a connection to a listener outside the sandbox, as when the
+// sandboxed process talks to the HTTP proxy port.
+const sendfileTo = (port: number) => `
+import os, socket
+cli = socket.socket(); cli.settimeout(3)
+cli.connect(('127.0.0.1', ${port}))
+fd = os.open('/etc/hosts', os.O_RDONLY)
+print('SENDFILE', os.sendfile(cli.fileno(), fd, 0, 16))
+`
+
+// connect() carries a peer. The no-peer allow must not open either one.
+const connectTCP4 = (addr: string, port: number) =>
+  `import socket; s = socket.socket(socket.AF_INET); s.settimeout(3); s.connect(('${addr}', ${port})); print('CONNECTED')`
+
+const connectTCP6 = (addr: string, port: number) =>
+  `import socket; s = socket.socket(socket.AF_INET6); s.settimeout(3); s.connect(('${addr}', ${port})); print('CONNECTED')`
+
+// connect() to a Unix socket path, which has no IP peer either.
+const connectUnix = (path: string) =>
+  `import socket; s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('${path}'); print('CONNECTED')`
+
+/** Listens on a loopback TCP port outside the sandbox. */
+async function listenTCP(): Promise<{ server: Server; port: number }> {
+  const server = createServer(s => s.resume())
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  return { server, port: (server.address() as { port: number }).port }
+}
+
+describe.if(isMacOS)('macOS Seatbelt sendfile (#860)', () => {
+  it('should allow sendfile over IPv4 loopback with allowLocalBinding', () => {
+    const result = runInSandbox(sendfileLoopback('AF_INET', '127.0.0.1'), true)
+
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('SENDFILE 16')
+  })
+
+  it('should allow sendfile over IPv6 loopback with allowLocalBinding', () => {
+    const result = runInSandbox(sendfileLoopback('AF_INET6', '::1'), true)
+
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('SENDFILE 16')
+  })
+
+  it('should allow sendfile to the proxy port without allowLocalBinding', async () => {
+    const { server, port } = await listenTCP()
+    try {
+      const result = runInSandbox(sendfileTo(port), false, undefined, {
+        httpProxyPort: port,
+      })
+
+      expect(result.status).toBe(0)
+      expect(result.stdout).toContain('SENDFILE 16')
+    } finally {
+      server.close()
+    }
+  })
+
+  it('should still block outbound IPv4 to a non-loopback host', () => {
+    const result = runInSandbox(connectTCP4('1.1.1.1', 443), true)
+
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('Operation not permitted')
+  })
+
+  it('should still block outbound IPv6 to a non-loopback host', () => {
+    const result = runInSandbox(connectTCP6('2001:db8::1', 443), true)
+
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('Operation not permitted')
+  })
+
+  it('should keep Unix sockets blocked unless they are allowed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'srt-sendfile-'))
+    const path = join(dir, 'a.sock')
+    const server = createServer(s => s.resume())
+    await new Promise<void>(resolve => server.listen(path, resolve))
+    try {
+      const blocked = runInSandbox(connectUnix(path), true)
+      expect(blocked.status).not.toBe(0)
+      expect(blocked.stderr).toContain('Operation not permitted')
+
+      // Control: the same connect works once the path is allowed, so the
+      // denial above is the profile and not a broken fixture.
+      const allowed = runInSandbox(connectUnix(path), true, undefined, {
+        allowUnixSockets: [dir],
+      })
+      expect(allowed.status).toBe(0)
+      expect(allowed.stdout).toContain('CONNECTED')
+    } finally {
+      server.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
 
 describe.if(isMacOS)('macOS Seatbelt allowLocalBinding', () => {
   describe('when allowLocalBinding is true', () => {
