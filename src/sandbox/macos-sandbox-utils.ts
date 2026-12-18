@@ -1140,7 +1140,14 @@ function generateSandboxProfile({
           '(allow signal (signal-number 0))',
         ]
       : []),
+    // (deny default) does not refuse process-info*, so the filtered allow
+    // below narrowed nothing: every same-user process could be read,
+    // including its arguments and environment (KERN_PROCARGS2). Refuse it
+    // by name, then allow it back for this sandbox. Listing pids has no
+    // target, so it is allowed on its own.
+    '(deny process-info*)',
     '(allow process-info* (target same-sandbox))',
+    '(allow process-info-listpids)',
     '(allow signal (target same-sandbox))',
     '(allow mach-priv-task-port (target same-sandbox))',
     '',
