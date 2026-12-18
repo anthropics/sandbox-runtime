@@ -984,6 +984,51 @@ describe.if(isMacOS)('macOS Seatbelt Process Enumeration', () => {
   })
 })
 
+describe.if(isMacOS)('macOS Seatbelt kern.hv_vmm_present sysctl', () => {
+  it('should allow reading kern.hv_vmm_present', () => {
+    // Chromium's base::CPU::Initialize() reads kern.hv_vmm_present through
+    // base::mac::IsVirtualMachine() with a PCHECK, so Chrome aborts at startup
+    // when the read is denied, even with --no-sandbox.
+    const scriptDir = join(tmpdir(), 'seatbelt-sysctl-test-' + Date.now())
+    mkdirSync(scriptDir, { recursive: true })
+    const scriptPath = join(scriptDir, 'hv_vmm_present.py')
+    writeFileSync(
+      scriptPath,
+      [
+        'import ctypes, ctypes.util',
+        'libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)',
+        'value = ctypes.c_int(-1)',
+        'size = ctypes.c_size_t(ctypes.sizeof(value))',
+        'ret = libc.sysctlbyname(b"kern.hv_vmm_present", ctypes.byref(value), ctypes.byref(size), None, 0)',
+        'print("RESULT:", ret, ctypes.get_errno(), value.value)',
+      ].join('\n'),
+    )
+
+    try {
+      // A write restriction makes wrapCommandWithSandboxMacOS apply the
+      // profile instead of returning the command unwrapped.
+      const wrappedCommand = wrapCommandWithSandboxMacOS({
+        command: `python3 -I ${scriptPath}`,
+        needsNetworkRestriction: false,
+        readConfig: undefined,
+        writeConfig: { allowOnly: [scriptDir], denyWithinAllow: [] },
+      })
+      expect(wrappedCommand).toContain('sandbox-exec')
+
+      const result = spawnSync(wrappedCommand, {
+        shell: true,
+        encoding: 'utf8',
+        timeout: 5000,
+      })
+
+      expect(result.status).toBe(0)
+      expect(result.stdout).toMatch(/RESULT: 0 0 [01]/)
+    } finally {
+      rmSync(scriptDir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe.if(isMacOS)('macOS Seatbelt allowMachLookup', () => {
   it('should emit global-name and global-name-prefix rules for configured services', () => {
     const wrappedCommand = wrapCommandWithSandboxMacOS({
