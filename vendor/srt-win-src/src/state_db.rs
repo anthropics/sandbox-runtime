@@ -222,22 +222,17 @@ impl Drop for InitMutex {
         use windows::Win32::Storage::FileSystem::UnlockFile;
         let file = &self.file;
         // The word goes before the lock does: a waiter never reads
-        // "a profile operation" of a holder that has let go.
-        if MARKED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            let _ = file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT);
-        }
+        // the word of a holder that has let go.
+        let _ = file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT);
         unsafe {
             let _ = UnlockFile(HANDLE(file.as_raw_handle()), 0, 0, 1, 0);
         }
     }
 }
 
-/// This process wrote the profile-operation word and clears it when
-/// its outermost guard goes.
-static MARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Where in the lock file the holder says it is a profile operation,
-/// and how long that word is: `profile <pid>`, padded with newlines.
+/// and how long that word is: `profile <pid>` during a profile
+/// operation, else `holder <pid>`, padded with newlines.
 const LOCK_WORD_AT: u64 = 8;
 const LOCK_WORD_LEN: usize = 24;
 
@@ -250,16 +245,12 @@ fn lock_file_path() -> Result<PathBuf> {
 /// command that takes the lock only to refuse never says so.
 pub fn mark_profile_operation() -> Result<()> {
     use std::os::windows::fs::FileExt;
-    let mut word = [b'\n'; LOCK_WORD_LEN];
-    let text = format!("profile {}", std::process::id());
-    word[..text.len()].copy_from_slice(text.as_bytes());
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(lock_file_path()?)
         .context("open the init lock to mark it")?;
-    file.seek_write(&word, LOCK_WORD_AT)
+    file.seek_write(&lock_word("profile"), LOCK_WORD_AT)
         .context("mark the init lock")?;
-    MARKED.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 
@@ -277,14 +268,39 @@ fn word_says_profile_operation(file: &std::fs::File) -> bool {
     profile_word_pid(&word).is_some_and(pid_is_running)
 }
 
+/// The word this process writes while it holds the lock.
+fn lock_word(kind: &str) -> [u8; LOCK_WORD_LEN] {
+    let mut word = [b'\n'; LOCK_WORD_LEN];
+    let text = format!("{kind} {}", std::process::id());
+    word[..text.len()].copy_from_slice(text.as_bytes());
+    word
+}
+
 /// The pid in a profile-operation word; `None` for anything else.
 fn profile_word_pid(word: &[u8]) -> Option<u32> {
+    word_pid(word, "profile ")
+}
+
+fn word_pid(word: &[u8], prefix: &str) -> Option<u32> {
     std::str::from_utf8(word)
         .ok()?
         .trim_end_matches('\n')
-        .strip_prefix("profile ")?
+        .strip_prefix(prefix)?
         .parse()
         .ok()
+}
+
+/// The process that holds the lock, if the word names one that is still
+/// running. Only for a message: nothing is decided on it.
+fn running_holder_pid(file: &std::fs::File) -> Option<u32> {
+    use std::os::windows::fs::FileExt;
+    let mut word = [0u8; LOCK_WORD_LEN];
+    if file.seek_read(&mut word, LOCK_WORD_AT).ok()? != LOCK_WORD_LEN {
+        return None;
+    }
+    word_pid(&word, "holder ")
+        .or_else(|| profile_word_pid(&word))
+        .filter(|&pid| pid_is_running(pid))
 }
 
 fn pid_is_running(pid: u32) -> bool {
@@ -397,9 +413,9 @@ impl InitMutex {
                 )
             };
             if r.is_ok() {
-                // Clear what a holder that was killed left behind.
-                file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT)
-                    .context("clear the init lock's word")?;
+                // Also replaces what a holder that was killed left behind.
+                file.seek_write(&lock_word("holder"), LOCK_WORD_AT)
+                    .context("write the init lock's word")?;
                 return Ok(Self { file });
             }
             // Held. After the short wait: if it is held for the walk
@@ -410,8 +426,11 @@ impl InitMutex {
             if waited() >= timeout_ms {
                 bail!(
                     "init lock {} not acquired within {timeout_ms}ms — \
-                     another srt-win/broker is holding it (wedged?)",
+                     another srt-win/broker{} is holding it (wedged?)",
                     path.display(),
+                    running_holder_pid(&file)
+                        .map(|pid| format!(" (process {pid})"))
+                        .unwrap_or_default(),
                 );
             }
             std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
@@ -2324,6 +2343,11 @@ mod tests {
         let busy = |r: Result<InitMutex>| r.err().is_some_and(|e| e.is::<ProfileBusy>());
         let held = InitMutex::acquire_within(100, 400).unwrap();
         let r = InitMutex::acquire_within(100, 400);
+        let told = format!("{:#}", r.as_ref().err().unwrap());
+        assert!(
+            told.contains(&format!("(process {})", std::process::id())),
+            "{told}"
+        );
         assert!(r.is_err() && !busy(r));
         assert!(!profile_operation_running());
         mark_profile_operation().unwrap();

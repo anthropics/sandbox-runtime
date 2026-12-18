@@ -895,6 +895,62 @@ pub fn set_handle_owner_admins(h: &crate::util::OwnedHandle, label: &str) -> Res
     win32_ok(r, &format!("SetSecurityInfo(owner, {label})"))
 }
 
+/// Set OWNER = this process's user on an open handle that carries
+/// `WRITE_OWNER`. A token's own user is always an owner it may set.
+pub fn set_handle_owner_current_user(h: windows::Win32::Foundation::HANDLE) -> Result<()> {
+    let user = crate::sid::LocalPsid::from_string(&crate::sid::current_user_sid()?)?;
+    let r = unsafe {
+        SetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(user.as_psid()),
+            None,
+            None,
+            None,
+        )
+    };
+    win32_ok(r, "SetSecurityInfo(owner, current user)")
+}
+
+/// Whether the open file's DACL lets every signed-in user modify it, as
+/// what a drive root hands down by default does. Any deny counts as no.
+pub(crate) fn authenticated_users_may_modify(
+    h: windows::Win32::Foundation::HANDLE,
+    label: &str,
+) -> Result<bool> {
+    const AUTHENTICATED_USERS: &str = "S-1-5-11";
+    let modify = Mask::MODIFY_NO_FDC.bits();
+    let aces = read_aces_at(DaclTarget::Handle(h, label))?;
+    Ok(!aces.iter().any(|a| a.deny)
+        && aces
+            .iter()
+            .any(|a| a.sid == AUTHENTICATED_USERS && a.mask & modify == modify))
+}
+
+/// The string SID of the owner of the object at `path`.
+#[cfg(test)]
+pub(crate) fn owner_of(path: &str) -> Result<String> {
+    let w = wstr(path);
+    let mut owner = PSID::default();
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+    let r = unsafe {
+        GetNamedSecurityInfoW(
+            pcwstr(&w),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut psd,
+        )
+    };
+    win32_ok(r, "GetNamedSecurityInfoW(owner)")?;
+    let _sd = OwnedSd::from_raw(psd);
+    crate::sid::psid_to_string(owner)
+}
+
 /// Write a PROTECTED DACL parsed from `sddl` onto an open handle
 /// (see [`open_for_security_no_follow`] for why by-handle).
 pub fn set_handle_dacl_from_sddl(
