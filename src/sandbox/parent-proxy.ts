@@ -414,6 +414,65 @@ export function relayResponseHead(
 }
 
 /**
+ * Forward an upstream 103 Early Hints head to the client as it arrives.
+ *
+ * The runtime reports interim responses on the client request's
+ * `information` event, and nothing else in the proxy listens for them, so
+ * without this an upstream's preload hints are silently dropped and the
+ * client only ever sees the final response. Only 103 is relayed: it is
+ * the one interim head a server response can send ahead of its final
+ * head, and the one a client can act on before that final response
+ * exists.
+ *
+ * The hints go through the same removals as a final head: hop-by-hop
+ * headers, and any the caller strips from responses (matched with case
+ * and `-`, `_` and `.` folded, as they are matched on a final head). A
+ * Content-Length is dropped too: an interim head carries no body, so a
+ * length on it can only misframe what follows for the client. An
+ * HTTP/1.0 client is sent no hints, as it may take the interim head for
+ * the final response. A head the runtime refuses to send is dropped
+ * rather than allowed to take the exchange down with it; the final
+ * response still follows.
+ */
+export function relayEarlyHints(
+  upstream: ClientRequest,
+  res: ServerResponse,
+  {
+    stripResponseHeaders,
+    httpVersion,
+  }: { stripResponseHeaders?: string[]; httpVersion?: string } = {},
+): void {
+  const [major, minor] = (httpVersion ?? '1.1').split('.').map(Number)
+  if (!(major! > 1 || (major === 1 && minor! >= 1))) return
+  if (typeof res.writeEarlyHints !== 'function') return
+  upstream.on('information', info => {
+    if (info.statusCode !== 103) return
+    if (res.headersSent || res.destroyed || res.writableEnded) return
+    const headers = stripHopByHop(info.headers)
+    delete headers['content-length']
+    if (stripResponseHeaders) {
+      const fold = (name: string): string =>
+        name.toLowerCase().replace(/[_.]/g, '-')
+      const drop = new Set(stripResponseHeaders.map(fold))
+      for (const name of Object.keys(headers)) {
+        if (drop.has(fold(name))) delete headers[name]
+      }
+    }
+    if (Object.keys(headers).length === 0) return
+    try {
+      res.writeEarlyHints(headers)
+    } catch (err) {
+      logForDebugging(
+        `Dropping an upstream 103 head the client response refused: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        { level: 'error' },
+      )
+    }
+  })
+}
+
+/**
  * Calls `fail` for an error of a forwarded request, unless its answer has
  * arrived whole by then. An upstream that sends more than the Content-Length
  * it declared (one that counts characters for bytes) has those bytes taken for
