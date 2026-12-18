@@ -10,6 +10,7 @@
  */
 
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
+import type { AgentOptions } from 'node:https'
 import { createServer as createHttpServer } from 'node:http'
 import type {
   ClientRequest,
@@ -66,6 +67,11 @@ import {
   relayResponseHead,
   stripHopByHop,
 } from './parent-proxy.js'
+import {
+  asParentTunnelError,
+  type ParentTunnel,
+  ParentTunnelAgent,
+} from './parent-tunnel.js'
 import { sha256Hex } from './aws-sigv4.js'
 import type { PlanSigv4 } from './credential-aws-pairs.js'
 
@@ -318,6 +324,8 @@ export type TerminateTarget = {
   upstreamCA?: string | Buffer | Array<string | Buffer>
   /** Upstream-leg name resolution, already bound for this target (see HttpProxyServerOptions.lookupFor). */
   lookup?: LookupFunction
+  /** Carries the upstream leg in place of a direct dial (see HttpProxyServerOptions.parentTunnel). */
+  parentTunnel?: ParentTunnel
   /**
    * Called when filterRequest denies a parsed request, with the verified
    * method/URL and the decision reason. Carried on the target so the
@@ -902,7 +910,7 @@ type UpstreamLeg = {
 }
 
 function createUpstreamLeg(target: TerminateTarget): UpstreamLeg {
-  const agent = new HttpsAgent({
+  const options: AgentOptions = {
     keepAlive: true,
     maxSockets: 1,
     // We're a TLS-terminating proxy, not a trust boundary for the upstream
@@ -914,7 +922,10 @@ function createUpstreamLeg(target: TerminateTarget): UpstreamLeg {
     checkServerIdentity: (_host, cert) =>
       checkServerIdentity(target.hostname, cert),
     ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
-  })
+  }
+  const agent = target.parentTunnel
+    ? new ParentTunnelAgent(target.parentTunnel, options)
+    : new HttpsAgent(options)
   let vetted: Promise<DirectRequestOptions> | undefined
   return {
     agent,
@@ -923,7 +934,8 @@ function createUpstreamLeg(target: TerminateTarget): UpstreamLeg {
         const probe = directRequestOptions(
           target.hostname,
           target.port,
-          target.lookup,
+          // A parent is given the name, so nothing is looked up or probed here.
+          target.parentTunnel ? undefined : target.lookup,
           true,
         )
         vetted = probe
@@ -1298,7 +1310,11 @@ async function forwardUpstream(
       req.socket.destroy()
       return
     }
-    respondUpstreamError(res, err, target.denyHeader)
+    respondUpstreamError(
+      res,
+      target.parentTunnel ? asParentTunnelError(err) : err,
+      target.denyHeader,
+    )
   }
   // Vet and pick the upstream address first (see createUpstreamLeg); the
   // name stays in Host and SNI.
@@ -1315,7 +1331,7 @@ async function forwardUpstream(
     return
   }
 
-  // TODO(terminating-tls): honour parentProxy for the upstream leg.
+  // TODO(terminating-tls): honour the sandbox's parentProxy for the upstream leg.
   const upstream = httpsRequest(
     {
       ...direct,

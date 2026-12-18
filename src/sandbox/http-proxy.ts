@@ -51,6 +51,7 @@ import {
 } from './body-substitution.js'
 import type { PlanSigv4 } from './credential-aws-pairs.js'
 import type { ResolvedParentProxy } from './parent-proxy.js'
+import type { ParentTunnel } from './parent-tunnel.js'
 import { isResolvedAddressDenied } from './resolved-address-guard.js'
 import {
   canonicalizeHost,
@@ -247,6 +248,13 @@ export interface HttpProxyServerOptions {
   parentProxy?: ResolvedParentProxy
 
   /**
+   * A proxy that carries the upstream leg of every TLS-terminated request.
+   * Requests sent without a CONNECT are then refused. With
+   * `refuseOpaqueTunnels`, that leaves no way around it.
+   */
+  parentTunnel?: ParentTunnel
+
+  /**
    * Name resolution for DIRECT dials (opaque CONNECT tunnel, plain-HTTP
    * forward, TLS-terminated upstream leg), bound per destination port and
    * requesting command. The manager returns the resolved-address guard's
@@ -329,7 +337,8 @@ export interface HttpProxyServerOptions {
    * `host_not_allowed` (the host allowlist), `misdirected` (a 421 from
    * requireHostMatch), `bad_request` (a request-target or request the
    * proxy cannot forward), `opaque_tunnel` (refuseOpaqueTunnels),
-   * `address_not_allowed` (a resolved-address refusal), and, for a
+   * `address_not_allowed` (a resolved-address refusal), `parent_refused`,
+   * `parent_unavailable` and `tunnel_required` (parentTunnel), and, for a
    * filterRequest deny, the decision's `mark` (`denied` when it has none).
    */
   denyHeader?: string
@@ -857,6 +866,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
               port,
               upstreamCA: options.tlsTerminateUpstreamCA,
               lookup,
+              parentTunnel: options.parentTunnel,
               stripResponseHeaders: options.stripResponseHeaders,
               requireHostMatch: options.requireHostMatch,
               maxHeaderSize: options.maxHeaderSize,
@@ -1096,6 +1106,15 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       // Client may have disconnected while we awaited the filter; bail now
       // rather than dialing an upstream nobody will read from.
       if (req.socket.destroyed) return
+
+      if (options.parentTunnel) {
+        respondDenied(
+          res,
+          'only HTTPS, in a CONNECT tunnel, goes through the parent proxy',
+          markFor('tunnel_required'),
+        )
+        return
+      }
 
       // Same rule as the CONNECT handler: everything after the allow
       // decision keys off the canonical spelling. The URL parser has

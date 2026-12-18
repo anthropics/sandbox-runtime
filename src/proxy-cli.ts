@@ -8,6 +8,8 @@
 import pkg from '../package.json' with { type: 'json' }
 import { Command } from 'commander'
 import { isIPv4, isIPv6 } from 'node:net'
+import { stripBrackets } from './sandbox/parent-proxy.js'
+import { type ParentTunnel, readToken } from './sandbox/parent-tunnel.js'
 import {
   openFdStreams,
   readPemFromFd,
@@ -67,6 +69,14 @@ export async function runProxyCli(argv: string[]): Promise<void> {
     .option(
       '--plaintext-header-set',
       'let allow verdicts set headers on plain-HTTP requests (cleartext)',
+    )
+    .option(
+      '--parent-proxy <url>',
+      'send every allowed request through this HTTP or HTTPS proxy, and none directly',
+    )
+    .option(
+      '--parent-proxy-token-file <path>',
+      'read a bearer token for --parent-proxy from this regular file, for each connection',
     )
     .option('-d, --debug', 'enable debug logging')
     .option(
@@ -145,6 +155,11 @@ export async function runProxyCli(argv: string[]): Promise<void> {
           : undefined,
       stripResponseHeaders: o.stripResponseHeader as string[] | undefined,
       plaintextHeaderSet: o.plaintextHeaderSet === true,
+      parentTunnel: parseParentTunnel(
+        o.parentProxy as string | undefined,
+        o.parentProxyTokenFile as string | undefined,
+        typeof o.caFd === 'number',
+      ),
       onClosed: why => {
         console.error(`srt proxy: stopped (${why})`)
         process.exit(why.startsWith('start failed') ? 1 : 0)
@@ -152,6 +167,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
     })
     process.once('SIGTERM', () => void p.close('SIGTERM'))
     await p.ready
+    await warnOfBadTokenFile(o.parentProxyTokenFile as string | undefined)
     const a = 'fd' in listen ? null : p.listener.address()
     console.error(
       `srt proxy: serving ${a && typeof a !== 'string' ? `${a.address}:${a.port}` : `fd ${(listen as { fd: number }).fd}`}`,
@@ -159,6 +175,47 @@ export async function runProxyCli(argv: string[]): Promise<void> {
   } catch (e) {
     fail((e as Error).message)
   }
+}
+
+function parseParentTunnel(
+  address: string | undefined,
+  tokenFile: string | undefined,
+  terminatesTls: boolean,
+): ParentTunnel | undefined {
+  if (address === undefined && tokenFile === undefined) return undefined
+  const bun = process.versions.bun
+  if (bun && bun.localeCompare('1.4.4', 'en', { numeric: true }) < 0)
+    throw new Error(
+      `--parent-proxy needs Node, or Bun 1.4.4 or later (this is Bun ${bun})`,
+    )
+  const url = address && URL.canParse(address) ? new URL(address) : undefined
+  // The address isn't quoted, since a rejected one may hold a password.
+  if (!url || !/^https?:$/.test(url.protocol) || url.href !== `${url.origin}/`)
+    throw new Error(
+      '--parent-proxy needs http://<host:port> or https://<host:port>, with no user or path',
+    )
+  if (
+    tokenFile !== undefined &&
+    url.protocol === 'http:' &&
+    !isLoopbackHost(stripBrackets(url.hostname))
+  )
+    throw new Error(
+      '--parent-proxy-token-file needs an https or loopback --parent-proxy, so that the token is not sent in cleartext',
+    )
+  if (!terminatesTls)
+    throw new Error(
+      '--parent-proxy needs --ca-fd, since only requests in a terminated tunnel go through the parent',
+    )
+  return { url, tokenFile }
+}
+
+/** Only a warning, since the host may write the file later. */
+async function warnOfBadTokenFile(path: string | undefined): Promise<void> {
+  if (path === undefined) return
+  // The path isn't quoted, since a host may pass the token itself by mistake.
+  await readToken(path).catch((err: Error) =>
+    console.error(`srt proxy: warning: ${err.message}`),
+  )
 }
 
 /** Whether a `--listen` host can only be reached from this machine. */

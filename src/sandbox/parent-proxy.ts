@@ -229,6 +229,13 @@ export interface ConnectTunnelOptions {
   timeoutMs?: number
 }
 
+/** The proxy answered a CONNECT with something other than a 2xx. */
+export class ConnectRefusedError extends Error {
+  constructor(readonly statusLine: string) {
+    super(`Proxy refused CONNECT: ${statusLine}`)
+  }
+}
+
 /**
  * Generic CONNECT-tunnel: dial a proxy transport (unix/tcp/tls), send
  * `CONNECT host:port`, wait for a 2xx, and resolve with the tunnelled socket.
@@ -301,7 +308,7 @@ export function openConnectTunnel(opts: ConnectTunnelOptions): Promise<Socket> {
 
         const statusLine = buf.slice(0, buf.indexOf('\r\n'))
         if (!/^HTTP\/1\.[01] 2\d\d(?:\s|$)/.test(statusLine)) {
-          return fail(new Error(`Proxy refused CONNECT: ${statusLine.trim()}`))
+          return fail(new ConnectRefusedError(statusLine.trim()))
         }
 
         // Re-emit any bytes that arrived after the header terminator.
