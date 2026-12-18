@@ -861,7 +861,14 @@ export const NetworkConfigSchema = z.object({
     )
     .optional()
     .describe(
-      'macOS only: Additional XPC/Mach service names to allow looking up. Supports trailing-wildcard prefix matching (e.g., "2BUA8C4S2C.com.1password.*"). Needed for tools like 1Password CLI, Playwright, or the iOS Simulator that communicate via XPC.',
+      'macOS only: additional XPC/Mach service names to allow looking up. ' +
+        'A trailing "*" matches a prefix (for example ' +
+        '"2BUA8C4S2C.com.1password.*"). Needed for tools such as the ' +
+        '1Password CLI, Playwright, and the iOS Simulator. xcrun simctl ' +
+        'needs "com.apple.CoreSimulator.CoreSimulatorService", ' +
+        '"com.apple.CoreSimulator.simdiskimaged" and ' +
+        '"com.apple.CoreSimulator.SimLaunchHost-*", which are not allowed ' +
+        'by default.',
     ),
   httpProxyPort: z
     .number()
