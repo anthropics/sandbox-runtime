@@ -65,6 +65,9 @@ import {
   wrapCommandWithSandboxLinux,
   initializeLinuxNetworkBridge,
   type LinuxNetworkBridgeContext,
+  startHostPortBridge,
+  type HostPortBridge,
+  type HostPortSocket,
   checkLinuxDependencies,
   type SandboxDependencyCheck,
   cleanupBwrapMountPoints,
@@ -210,6 +213,12 @@ let cleanupRegistered = false
 let ownInstallLogged = false
 let logMonitorShutdown: (() => void) | undefined
 let linuxMonitor: LinuxViolationMonitor | undefined
+// Linux: one host bridge per `network.allowLocalPorts` port, started by the
+// first wrap that asks for it and shared by every later one, like the proxy
+// bridges. A promise, so two wraps asking at once start one bridge.
+const hostPortBridges = new Map<number, Promise<HostPortBridge>>()
+// The same bridges once started, for the 'exit' handler, which cannot await.
+const startedHostPortBridges = new Set<HostPortBridge>()
 let parentProxy: ResolvedParentProxy | undefined
 /** Read live through {@link directLookup}, so a config update applies to the next dial. */
 let resolvedAddressGuard: ResolvedAddressGuard = createResolvedAddressGuard()
@@ -482,6 +491,7 @@ function registerCleanup(): void {
     if (mitmCA) disposeMitmCASync(mitmCA)
     muxProxyServer?.removeBackendSocketSync()
     maskedFileStore.dispose()
+    stopHostPortBridgesSync()
     // A bridge told to end removes its own socket, but not every time.
     const bridge = managerContext?.linuxBridge
     for (const path of [bridge?.httpSocketPath, bridge?.socksSocketPath]) {
@@ -2616,6 +2626,103 @@ function getAllowLocalBinding(): boolean | undefined {
   return config?.network?.allowLocalBinding
 }
 
+/** Linux: `network.allowLocalPorts` without repeats, and without the ports
+ *  the proxy relays take inside the sandbox. Read from the configuration
+ *  alone, as on macOS. */
+function getAllowLocalPortsLinux(): number[] {
+  const ports = new Set(config?.network?.allowLocalPorts ?? [])
+  for (const taken of [3128, 1080]) {
+    if (ports.delete(taken)) {
+      logForDebugging(
+        `network.allowLocalPorts: ${taken} is skipped on Linux, where a proxy relay takes it inside the sandbox`,
+        { level: 'error' },
+      )
+    }
+  }
+  return [...ports]
+}
+
+/** A bridge that has not exited. */
+function isLive(bridge: HostPortBridge): boolean {
+  return bridge.process.exitCode === null && bridge.process.signalCode === null
+}
+
+/** Start, or reuse, the host bridge of each port, and return their sockets. */
+async function ensureHostPortBridges(
+  ports: number[],
+): Promise<HostPortSocket[]> {
+  return Promise.all(
+    ports.map(async (port): Promise<HostPortSocket> => {
+      for (;;) {
+        const pending = hostPortBridges.get(port)
+        if (!pending) break
+        const bridge = await pending.catch(() => undefined)
+        if (bridge && isLive(bridge)) {
+          return { port, socketPath: bridge.socketPath }
+        }
+        // Dead or failed: start a new one, unless another wrap already has.
+        if (hostPortBridges.get(port) === pending) {
+          hostPortBridges.delete(port)
+          if (bridge) fs.rmSync(bridge.socketPath, { force: true })
+          break
+        }
+      }
+      const started = startHostPortBridge(port, config?.socatPath)
+      hostPortBridges.set(port, started)
+      started.then(
+        bridge => startedHostPortBridges.add(bridge),
+        () => {
+          if (hostPortBridges.get(port) === started)
+            hostPortBridges.delete(port)
+        },
+      )
+      const bridge = await started
+      return { port, socketPath: bridge.socketPath }
+    }),
+  )
+}
+
+/** For the 'exit' handler: signal every started host port bridge and remove
+ *  its socket, without awaiting anything. */
+function stopHostPortBridgesSync(): void {
+  for (const bridge of startedHostPortBridges) {
+    try {
+      if (bridge.process.pid && isLive(bridge)) {
+        process.kill(bridge.process.pid, 'SIGTERM')
+      }
+    } catch {
+      // Best effort: an 'exit' handler must not throw.
+    }
+    try {
+      fs.rmSync(bridge.socketPath, { force: true })
+    } catch {
+      // Best effort.
+    }
+  }
+  startedHostPortBridges.clear()
+}
+
+/** Stop every host port bridge and remove its socket. */
+async function stopHostPortBridges(): Promise<void> {
+  const pending = [...hostPortBridges.values()]
+  hostPortBridges.clear()
+  await Promise.all(
+    pending.map(async started => {
+      const bridge = await started.catch(() => undefined)
+      if (!bridge) return
+      startedHostPortBridges.delete(bridge)
+      await killBridgeProcess(bridge.process, `host port ${bridge.port}`)
+      try {
+        fs.rmSync(bridge.socketPath, { force: true })
+      } catch (err) {
+        logForDebugging(`Host port socket cleanup error: ${err}`, {
+          level: 'error',
+        })
+      }
+    }),
+  )
+}
+
 function getAllowMachLookup(): string[] | undefined {
   return config?.network?.allowMachLookup
 }
@@ -3042,6 +3149,16 @@ async function wrapWithSandboxOnce(
     await waitForNetworkInitialization()
   }
 
+  // Linux: the host bridges for network.allowLocalPorts. Started here, before
+  // the check below, since nothing after it awaits; a configuration replaced
+  // meanwhile makes the wrap start over and ask again.
+  const allowLocalPorts =
+    platform === 'linux' && needsNetworkProxy ? getAllowLocalPortsLinux() : []
+  const hostPortSockets =
+    allowLocalPorts.length > 0
+      ? await ensureHostPortBridges(allowLocalPorts)
+      : []
+
   // INVARIANT: one wrap, one configuration. updateConfig() can run in any of
   // the turns above, and what was read before it must not be put together
   // with what is read after it: the write list of one configuration with the
@@ -3147,6 +3264,7 @@ async function wrapWithSandboxOnce(
         seccompConfig: getSeccompConfig(),
         bwrapPath: config?.bwrapPath,
         socatPath: config?.socatPath,
+        hostPortSockets,
         observeSocketPath: linuxMonitor?.observeSocketPath,
         abortSignal,
       }).catch((err: unknown) => {
@@ -3818,6 +3936,10 @@ async function reset(): Promise<void> {
     linuxMonitor = undefined
   }
 
+  // Not awaited yet: on 'exit', reset() runs only up to its first await, and
+  // that has to be the one below, after the proxy bridges are signalled.
+  const hostPortBridgesStopped = stopHostPortBridges()
+
   if (managerContext?.linuxBridge) {
     const {
       httpSocketPath,
@@ -3855,6 +3977,7 @@ async function reset(): Promise<void> {
       }
     }
   }
+  await hostPortBridgesStopped
 
   // Close servers in parallel (only if they exist, i.e., were started by us)
   const closePromises: Promise<void>[] = []
