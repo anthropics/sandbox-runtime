@@ -1087,7 +1087,7 @@ function generateSandboxProfile({
   allowAllUnixSockets,
   allowLocalBinding,
   allowLocalPorts = [],
-  allowMachLookup,
+  allowMachLookup = [],
   allowIokitRegistryEntryClass = [],
   allowIokitUserClientClass = [],
   allowPty,
@@ -1219,6 +1219,17 @@ function generateSandboxProfile({
       cls => `  (iokit-user-client-class ${escapePath(cls)})`,
     ),
     ')',
+    ...(allowMachLookup.includes('com.apple.MTLCompilerService')
+      ? [
+          '',
+          '; Metal compiles shaders at run time (MTLDevice newLibraryWithSource:,',
+          '; mx.fast.metal_kernel) by asking MTLCompilerService to write its caches',
+          '; in these two per-user Darwin cache directories, and issues it a',
+          '; sandbox extension for them. Only these two directories are opened.',
+          '(allow file-write* file-issue-extension',
+          '  (regex #"^/private/var/folders/[^/]+/[^/]+/C/(com\\.apple\\.metalfe|com\\.apple\\.gpuarchiver)(/|$)"))',
+        ]
+      : []),
     '',
     '; IOKit properties',
     '(allow iokit-get-properties)',

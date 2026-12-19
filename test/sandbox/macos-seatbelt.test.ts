@@ -1072,3 +1072,54 @@ describe.if(isMacOS)('macOS Seatbelt allowIokit classes', () => {
     expect(result.status).toBe(0)
   })
 })
+
+describe.if(isMacOS)('macOS Seatbelt Metal shader cache', () => {
+  const base = {
+    command: 'true',
+    needsNetworkRestriction: true,
+    readConfig: undefined,
+    writeConfig: undefined,
+  }
+
+  it('should not open the Metal cache directories by default', () => {
+    expect(wrapCommandWithSandboxMacOS(base)).not.toContain('metalfe')
+    expect(
+      wrapCommandWithSandboxMacOS({
+        ...base,
+        allowMachLookup: ['com.example'],
+      }),
+    ).not.toContain('metalfe')
+  })
+
+  it('should open only metalfe and gpuarchiver when MTLCompilerService is allowed', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      ...base,
+      allowMachLookup: ['com.apple.MTLCompilerService'],
+    })
+    expect(wrapped).toContain('com\\.apple\\.metalfe|com\\.apple\\.gpuarchiver')
+    const rx = new RegExp(
+      '^/private/var/folders/[^/]+/[^/]+/C/(com\\.apple\\.metalfe|com\\.apple\\.gpuarchiver)(/|$)',
+    )
+    const dir = '/private/var/folders/fx/abc/C/'
+    expect(rx.test(dir + 'com.apple.metalfe/S1/x.pcm')).toBe(true)
+    expect(rx.test(dir + 'com.apple.gpuarchiver')).toBe(true)
+    expect(rx.test(dir + 'com.apple.metalfe.evil/x')).toBe(false)
+    expect(rx.test(dir + 'other/x')).toBe(false)
+    expect(rx.test('/private/var/folders/fx/abc/T/com.apple.metalfe/x')).toBe(
+      false,
+    )
+  })
+
+  it('should emit a profile sandbox-exec accepts', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      ...base,
+      allowMachLookup: ['com.apple.MTLCompilerService'],
+    })
+    const result = spawnSync(wrapped, {
+      shell: true,
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    expect(result.status).toBe(0)
+  })
+})
