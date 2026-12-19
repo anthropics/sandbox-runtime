@@ -2620,6 +2620,14 @@ function getAllowMachLookup(): string[] | undefined {
   return config?.network?.allowMachLookup
 }
 
+function getAllowIokitRegistryEntryClass(): string[] | undefined {
+  return config?.network?.allowIokitRegistryEntryClass
+}
+
+function getAllowIokitUserClientClass(): string[] | undefined {
+  return config?.network?.allowIokitUserClientClass
+}
+
 function getIgnoreViolations(): Record<string, string[]> | undefined {
   return config?.ignoreViolations
 }
@@ -3099,6 +3107,8 @@ async function wrapWithSandboxOnce(
         allowLocalBinding: getAllowLocalBinding(),
         allowLocalPorts: config?.network?.allowLocalPorts,
         allowMachLookup: getAllowMachLookup(),
+        allowIokitRegistryEntryClass: getAllowIokitRegistryEntryClass(),
+        allowIokitUserClientClass: getAllowIokitUserClientClass(),
         ignoreViolations: getIgnoreViolations(),
         allowPty,
         allowGitConfig: getAllowGitConfig(),
@@ -4044,6 +4054,8 @@ export interface ISandboxManager {
   getAllowUnixSockets(): string[] | undefined
   getAllowLocalBinding(): boolean | undefined
   getAllowMachLookup(): string[] | undefined
+  getAllowIokitRegistryEntryClass(): string[] | undefined
+  getAllowIokitUserClientClass(): string[] | undefined
   getIgnoreViolations(): Record<string, string[]> | undefined
   getEnableWeakerNestedSandbox(): boolean | undefined
   getProxyPort(): number | undefined
@@ -4178,6 +4190,8 @@ export const SandboxManager: ISandboxManager = {
   getAllowUnixSockets,
   getAllowLocalBinding,
   getAllowMachLookup,
+  getAllowIokitRegistryEntryClass,
+  getAllowIokitUserClientClass,
   getIgnoreViolations,
   getEnableWeakerNestedSandbox,
   getProxyPort,
