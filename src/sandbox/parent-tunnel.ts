@@ -163,13 +163,44 @@ function holdWritesUntilDrained(socket: Duplex, carrier: Duplex): void {
  * A failed write closes a socket with its input unread. That would lose the
  * answer of an upstream that refuses an upload and hangs up.
  */
-function holdWriteErrorUntilRead(tunnel: Socket): void {
+export function holdWriteErrorUntilRead(tunnel: Socket): void {
   const write = tunnel._write.bind(tunnel)
+  const destroy = tunnel.destroy.bind(tunnel)
+  let held: Error | undefined
+  let release: (() => void) | undefined
+  const hold = (err: Error, finish: () => void): void => {
+    if (held) return
+    held = err
+    release = () => {
+      release = undefined
+      finish()
+    }
+    tunnel.prependOnceListener('end', release)
+  }
+  tunnel._writev = undefined
   tunnel._write = (chunk, encoding, done) =>
     write(chunk, encoding, err => {
       if (!err || !tunnel.readable) done(err)
-      else tunnel.prependOnceListener('end', () => done(err))
+      else hold(err, () => done(err))
     })
+  tunnel.destroy = ((err?: Error) => {
+    // Bun's plain-TCP drain and error paths call destroy(err) directly after
+    // invoking the write callback (or on native write errors), which would
+    // otherwise close the socket before its unread reply is delivered.
+    if (
+      err &&
+      tunnel.readable &&
+      (err === held || (err as NodeJS.ErrnoException).syscall === 'write')
+    ) {
+      hold(err, () => destroy(err))
+      return tunnel
+    }
+    if (release) {
+      tunnel.off('end', release)
+      release = undefined
+    }
+    return destroy(err)
+  }) as Socket['destroy']
 }
 
 /** Network failures, as opposed to those of TLS, which a VPN wouldn't fix. */
