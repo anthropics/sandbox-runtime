@@ -18,6 +18,7 @@ import {
 import { isIP } from 'node:net'
 import { type Duplex, PassThrough, Readable } from 'node:stream'
 import { logForDebugging } from '../utils/debug.js'
+import { ParentTunnelError } from './parent-tunnel.js'
 import { isResolvedAddressDenied } from './resolved-address-guard.js'
 import { sanitizeDenialReason } from './sandbox-violation-store.js'
 
@@ -1015,8 +1016,8 @@ export function respondDenied(
 
 /**
  * Answer a failed upstream leg: a resolved-address refusal is a policy
- * denial (403 with the reason); anything else is a 502, or a bare destroy
- * once headers are out.
+ * denial (403 with the reason), and so is a parent proxy's; anything else is
+ * a 502, or a bare destroy once headers are out.
  */
 export function respondUpstreamError(
   res: ServerResponse,
@@ -1030,6 +1031,18 @@ export function respondUpstreamError(
       denyHeader !== undefined
         ? { name: denyHeader, value: 'address_not_allowed' }
         : undefined,
+    )
+  } else if (err instanceof ParentTunnelError) {
+    const refusal = err.unlisted ? 'host_not_allowed' : 'parent_refused'
+    const value = err.refused ? refusal : 'parent_unavailable'
+    // Some clients, such as npm, show the status line and not the body.
+    if (!res.headersSent)
+      res.statusMessage = err.message.replace(/[^ -~]/gu, '?')
+    respondDenied(
+      res,
+      err.message,
+      denyHeader !== undefined ? { name: denyHeader, value } : undefined,
+      err.refused ? 403 : 502,
     )
   } else if (!res.headersSent) {
     res.writeHead(502, { 'Content-Type': 'text/plain' })

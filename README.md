@@ -459,7 +459,9 @@ Uses an **allow-only pattern** - all network access is denied by default.
   - IPv6 literals must be bracketed, RFC 3986-style: `[::1]`, `[2001:db8::1]:443`. An unbracketed multi-colon entry is rejected as ambiguous (`2001:db8::1:443` is itself a valid address).
 - `network.deniedDomains` - Array of denied domains (checked first, takes precedence over allowedDomains). Same `:port` suffix, and a bare `*` (or `*:22`) is accepted for deny-all.
 - `network.deniedDomainReasons` - Optional map from a `deniedDomains` entry (matched by exact string) to a model-facing reason that appears in the `<sandbox_violations>` line when that entry denies a connection — say what is blocked and the sanctioned alternative (e.g. `{"github.com:22": "SSH pushes to GitHub are blocked; use an https:// remote"}`). Entries without a reason report a generic one. For SSH destinations (port 22), the reason is also delivered in-band: an SSH client tunneled through a no-auth SOCKS ProxyCommand (e.g. BSD `nc -X 5`) receives a pre-key-exchange SSH disconnect whose description is the reason, which OpenSSH prints verbatim — keep such reasons under ~400 ASCII characters, imperative first, since OpenSSH truncates and escapes non-ASCII. A client that does authenticate, as the `GIT_SSH_COMMAND` srt injects does, gets the reason on any port as the status phrase of the `403` that answers its CONNECT, which is what that command, and many an HTTP client, prints. There it is cleaned and cut as in the violation line, and every non-ASCII character becomes `?`, since clients disagree on how to read one in a status line.
+- `network.allowRead`, `allowWrite`, `askRead`, `askWrite`, `denyRead`, `denyWrite` - Rules on requests, see below.
 - `network.allowLocalBinding` - Let sandboxed commands use local ports directly (boolean, default: false). macOS: bind and accept on any local port, and connect to `localhost` on any port. Windows: connect to loopback addresses on any TCP or UDP port; it is part of the machine-wide install, see [Local servers on Windows](#local-servers-on-windows). Linux: ignored — the sandbox has its own network namespace, whose loopback is always usable and is not the host's.
+- `network.allowLocalPorts` - macOS only: ports on `localhost` that sandboxed commands may connect to directly (e.g. `[5432]`). Grants no binding or accepting. What listens there runs outside the sandbox, so a local proxy on such a port carries traffic past the allowlist.
 
 **Resolved-address check.** The allow/deny lists match by _name_, but whoever controls a permitted name's DNS (or any label under a permitted wildcard) controls what it resolves to. So before dialing an allowed **hostname** directly, the proxy resolves it once, drops any address in a denied set, and connects to a surviving address (the address that passed the check is the one dialed — there is no second lookup). If nothing survives, the connection is refused like any other policy denial: HTTP/CONNECT get `403` (`X-Proxy-Error: blocked-by-sandbox-runtime`, the reason in the body and, for a CONNECT, as the status phrase), SOCKS gets "connection not allowed by ruleset", and a `deny network-outbound host:port (resolved to a loopback address)` line — naming the class of address (loopback, link-local, this host's, cloud metadata, deny-listed, listed, …), not the address itself, which only the debug log carries — is recorded in the violation store.
 
@@ -492,6 +494,34 @@ These two are read at each CONNECT, so `updateConfig` changes them for the tunne
   }
 }
 ```
+
+**Rules on requests.** These lists are named and written like the filesystem's. A read is a `GET` or `HEAD` request with no body, and anything else is a write. A write gets an answer too, so `allowWrite` covers reads, and `askRead` and `denyRead` cover writes.
+
+```json
+{
+  "network": {
+    "allowedDomains": [],
+    "deniedDomains": [],
+    "tlsTerminate": {},
+    "allowRead": ["docs.example.com"],
+    "allowWrite": ["git.example.com"],
+    "denyWrite": [
+      "git.example.com/admin",
+      {
+        "path": "git.example.com/**/git-receive-pack",
+        "unless": ["git.example.com/my-org"],
+        "reason": "Push to my-org only"
+      }
+    ]
+  }
+}
+```
+
+- An entry is a host as in `allowedDomains`, then an optional path with the filesystem's globs. In the ask and deny lists a host takes `*` anywhere (`*-upload.example.com`), and a `*` in the path matches `/` too, as a segment can hold `%2F`. The path is matched decoded, in any letter case and without the query. An entry covers what is under it, except a glob in an allow list or in `unless`, which matches exactly.
+- A deny beats an ask, and an ask beats an allow. Unlike for files, `allowRead` doesn't reopen `denyRead`: exceptions go in `unless`.
+- A host in `allowRead` or `allowWrite` needs no `allowedDomains` entry, but masked credentials still go by `allowedDomains`. A request to it that neither list covers is asked about, whatever `allowedDomains` says.
+- A host whose requests a rule has to read is refused unless `tlsTerminate` was set when the proxy started and `excludeDomains` leaves the host out. A tunnel to it that hides the requests, such as SSH or SOCKS, is asked about, or refused where a deny rule names the host.
+- Library consumers answer what is asked with `network.ruleCallbacks.ask`, and judge an entry's `when` with `ruleCallbacks.holds`. Without them, both are refused.
 
 **Request rewriting** (with `network.filterRequest`, set by library consumers): an allow decision may also carry header edits (`removeHeaders`, `setHeaders`) and an `onResponse` observer, and a deny decision may choose its status (403 by default). These options are read when the proxy starts; `updateConfig` does not change them.
 
@@ -600,8 +630,24 @@ Examples:
 - `git.safeDirectories` - Directories git should treat as `safe.directory` inside the sandbox, where the working tree is owned by another user — the repository top level when the command runs from a subdirectory, say. Injected through `GIT_CONFIG_*` environment variables, and it grants no write access of its own.
 - `credentials` - Environment variables (`credentials.envVars`) and files (`credentials.files`) the sandboxed command must not read the real values of. `mode: "deny"` withholds the value; `mode: "mask"` puts a sentinel in its place inside the sandbox and has the proxy substitute the real value back on egress to the hosts that entry's `injectHosts` lists (default: `network.allowedDomains`). Masking requires `network.tlsTerminate`, so the real value only leaves over a verified TLS connection, unless `credentials.allowPlaintextInject` opts out. Files are masked on Linux only; macOS denies a masked file instead.
 - `allowAppleEvents` - Allow sending Apple Events and Launch Services open requests from the macOS sandbox (boolean, default: false). Without this, commands like `open`, `osascript`, and anything that opens URLs or scripts other apps via AppleScript fail with AppleScript error `-600` ("Application isn't running") or LaunchServices errors (`-10822`, `-54`). **Security warning:** enabling this means the sandbox no longer provides code-execution isolation. A sandboxed command can launch other applications via `open` with no user prompt, and anything it launches runs outside the sandbox's filesystem and network restrictions; scripting already-running apps via Apple Events is additionally gated by the user's per-app TCC automation consent. Embedders should only source this option from trusted user-level configuration — never from project-local files in a checked-out repository, which would let an attacker-authored project elevate its own sandbox permissions.
+- `default` - `"deny"` (default) or `"allow"`: what happens to whatever no section names. `"allow"` is macOS only and needs `network.default: "deny"`, the only value that key takes. It restricts only the network, and the ways a command could get another program to use it: Apple Events, Launch Services, launchd jobs, Mach services, mounts, signals, raw packets, Unix sockets and typing into the terminal. Everything else is allowed, unless `filesystem.default` is `"deny"`, which keeps the full sandbox. Commands get a `TMPDIR` of their own under `/private/tmp`, where they may create Unix sockets, and `tmux` starts a server there. `NODE_USE_ENV_PROXY=1` is set, so that Node's `fetch` uses the proxy. That needs Node 22.21 or later, or 24.5 or later: an older Node's `fetch` ignores the proxy and fails. A command wrapped with filesystem lists or credential env rules of its own keeps the default profile. When SRT itself runs inside any SRT sandbox (`SANDBOX_RUNTIME` is set and macOS refuses a second profile), the command runs under the outer one, so only the outer sandbox's rules apply. **Security warning:** this stops a command from reaching other hosts, not from writing a file that later runs outside the sandbox, such as a shell startup file.
+- `filesystem.default` - `"deny"` or `"allow"`, falling back to the top-level `default`: whether a path that no list names is writable. Reads are allowed either way. With `"allow"` (macOS and Linux), `denyRead` and `denyWrite` apply and the mandatory deny paths do not, so list what must stay as it is, such as the embedder's own settings, or the folder of a socket whose server runs what it is sent. On macOS a `denyWrite` path also holds through a linked folder. `filesystem.disabled: true` is unchanged and still ignores every list, and `disabled: false` wins over `"allow"`.
 
 ### Common Configuration Recipes
+
+**Restrict only the network** (macOS):
+
+```json
+{
+  "default": "allow",
+  "network": {
+    "default": "deny",
+    "allowedDomains": ["github.com"],
+    "deniedDomains": []
+  },
+  "filesystem": { "denyRead": [], "allowWrite": [], "denyWrite": ["~/.aws"] }
+}
+```
 
 **Allow GitHub access** (all necessary endpoints):
 
@@ -729,9 +775,7 @@ The package includes pre-generated seccomp BPF filters for x86-64 and arm archit
 
 **macOS requires:**
 
-- `ripgrep` - Fast search tool for deny path detection
-  - Install via Homebrew: `brew install ripgrep`
-  - Or download from: https://github.com/BurntSushi/ripgrep/releases
+- No additional dependencies.
 
 **Windows requires:**
 

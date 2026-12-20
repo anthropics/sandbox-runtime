@@ -3,6 +3,11 @@
  * This is the main configuration interface that consumers pass to SandboxManager.initialize()
  */
 
+import type {
+  NetworkGrant,
+  NetworkRestriction,
+  RuleCallbacks,
+} from './network-rules.js'
 import type { FilterRequestCallback } from './request-filter.js'
 
 import { isAbsolute, posix as posixPath, win32 as win32Path } from 'node:path'
@@ -67,6 +72,9 @@ const addressRangeSchema = z
     message:
       'Invalid IP address or CIDR range. Use an IPv4/IPv6 literal or CIDR, e.g. "10.0.0.0/8", "192.168.1.10", "fc00::/7" (IPv6 unbracketed).',
   })
+
+/** What happens to whatever no list names. */
+const defaultSchema = z.enum(['deny', 'allow'])
 
 /**
  * Schema for filesystem paths
@@ -671,10 +679,84 @@ export const CredentialsConfigSchema = z
   // block-level default) fails loudly instead of being silently stripped.
   .strict()
 
+/** A host as `hostSchema` takes it, then an optional path: `example.com/api/**`. */
+function rulePathsSchema(hostSchema: z.ZodType<string>) {
+  const one = z
+    .string()
+    .refine(value => hostSchema.safeParse(value.split('/', 1)[0]).success, {
+      message:
+        'Expected a host as in allowedDomains, then an optional path, such as "example.com/api/**"',
+    })
+  return { one, several: z.union([one, z.array(one).min(1)]) }
+}
+
+const grantedPaths = rulePathsSchema(domainPortPatternSchema)
+const restrictedPaths = rulePathsSchema(
+  z.union([
+    deniedDomainPatternSchema,
+    z.string().regex(/^[\w.-]*\*[\w.*-]*(:[1-9]\d{0,4})?$/),
+  ]),
+)
+const whenSchema = z
+  .unknown()
+  .describe(
+    'A condition for ruleCallbacks.holds to judge. Without that callback the request is refused.',
+  )
+
+const networkGrantsSchema: z.ZodOptional<z.ZodType<NetworkGrant[]>> = z
+  .array(
+    z.union([
+      grantedPaths.one,
+      z.object({ path: grantedPaths.several, when: whenSchema }).strict(),
+    ]),
+  )
+  .optional()
+
+const networkRestrictionsSchema: z.ZodOptional<
+  z.ZodType<NetworkRestriction[]>
+> = z
+  .array(
+    z.union([
+      restrictedPaths.one,
+      z
+        .object({
+          path: restrictedPaths.several,
+          when: whenSchema,
+          unless: z
+            .array(
+              z.union([
+                grantedPaths.one,
+                z
+                  .object({
+                    path: grantedPaths.several.optional(),
+                    when: whenSchema,
+                  })
+                  .strict(),
+              ]),
+            )
+            .optional()
+            .describe('What the rule leaves alone.'),
+          reason: z.string().min(1).optional(),
+          yesLasts: z
+            .enum(['request', 'session'])
+            .optional()
+            .describe('For ruleCallbacks.ask: the most that a yes may cover.'),
+        })
+        .strict(),
+    ]),
+  )
+  .optional()
+
 /**
  * Network configuration schema for validation
  */
 export const NetworkConfigSchema = z.object({
+  default: z
+    .literal('deny')
+    .optional()
+    .describe(
+      'Hosts that no list names are always denied. Must be spelled out beside a top-level default of "allow".',
+    ),
   allowedDomains: z
     .array(domainPortPatternSchema)
     .describe(
@@ -695,11 +777,29 @@ export const NetworkConfigSchema = z.object({
         'Reported in the <sandbox_violations> line when that entry denies a connection, and to the sandboxed client as the status phrase of the 403 that answers its CONNECT; entries without one use a generic reason. ' +
         'Keys are matched by exact entry string, so a key with no matching deniedDomains entry never fires.',
     ),
+  allowRead: networkGrantsSchema.describe(
+    'Where GET and HEAD requests may go. Other requests to a host named here or in allowWrite are asked about.',
+  ),
+  allowWrite: networkGrantsSchema.describe('Where any request may go.'),
+  askRead: networkRestrictionsSchema.describe(
+    'Where any request needs a yes from ruleCallbacks.ask.',
+  ),
+  askWrite: networkRestrictionsSchema.describe(
+    'Where a request other than GET and HEAD needs a yes from ruleCallbacks.ask.',
+  ),
+  denyRead: networkRestrictionsSchema.describe('Where any request is refused.'),
+  denyWrite: networkRestrictionsSchema.describe(
+    'Where a request other than GET and HEAD is refused.',
+  ),
+  ruleCallbacks: z
+    .custom<RuleCallbacks>(v => typeof v === 'object' && v !== null)
+    .optional()
+    .describe('For library consumers: answers the ask lists and `when`.'),
   strictAllowlist: z
     .boolean()
     .optional()
     .describe(
-      'If true, hosts not in allowedDomains are denied without consulting the ask callback, and a per-command allow list (registerCommandNetworkLists) is ignored. Set this when allowedDomains is policy enforcement, not a prompt-suppression hint.',
+      'If true, hosts not in allowedDomains, allowRead or allowWrite are denied without consulting the ask callback, and a per-command allow list (registerCommandNetworkLists) is ignored. Set this when allowedDomains is policy enforcement, not a prompt-suppression hint.',
     ),
   deniedResolvedAddresses: z
     .array(addressRangeSchema)
@@ -739,6 +839,12 @@ export const NetworkConfigSchema = z.object({
         'always usable and is not the host one. Every service listening ' +
         'on localhost becomes reachable, including any local proxy or ' +
         'forwarder that would carry traffic off the machine.',
+    ),
+  allowLocalPorts: z
+    .array(z.number().int().min(1).max(65535))
+    .optional()
+    .describe(
+      'macOS only: ports on localhost that sandboxed commands may connect to directly. Grants no binding or accepting. What listens there runs outside the sandbox.',
     ),
   allowMachLookup: z
     .array(
@@ -790,8 +896,8 @@ export const NetworkConfigSchema = z.object({
         'setHeaders) and an onResponse observer. Denied requests get the ' +
         'status (403 by default) with the reason. If the callback throws, the ' +
         'request is denied. Applies to plain HTTP through the proxy and, ' +
-        'when tlsTerminate is configured, to terminated HTTPS. SRT does not ' +
-        'provide a policy language; library consumers own matching. This and ' +
+        'when tlsTerminate is configured, to terminated HTTPS. It is asked ' +
+        'before allowRead and the lists beside it. This and ' +
         'the five options after it are read when the proxy starts; ' +
         'updateConfig does not change them.',
     ),
@@ -955,6 +1061,13 @@ export const NetworkConfigSchema = z.object({
  * Filesystem configuration schema for validation
  */
 export const FilesystemConfigSchema = z.object({
+  default: defaultSchema
+    .optional()
+    .describe(
+      'Whether a path that no list names is writable. Falls back to the top-level default. ' +
+        'With "allow", denyRead and denyWrite apply, the built-in mandatory write protections ' +
+        'do NOT, and allowWrite is not needed. Reads are allowed either way. Not on Windows.',
+    ),
   disabled: z
     .boolean()
     .optional()
@@ -1188,6 +1301,13 @@ function addInertSlashedDenyGlobIssue(
  */
 export const SandboxRuntimeConfigSchema = z
   .object({
+    default: defaultSchema
+      .optional()
+      .describe(
+        'What happens to whatever no section names (default: "deny"). "allow" is macOS only and ' +
+          'needs network.default: "deny": only the network is restricted, and the apps and ' +
+          'services that could use it for a command.',
+      ),
     network: NetworkConfigSchema.describe('Network restrictions configuration'),
     filesystem: FilesystemConfigSchema.describe(
       'Filesystem restrictions configuration',
@@ -1284,6 +1404,18 @@ export const SandboxRuntimeConfigSchema = z
     ),
   })
   .superRefine((cfg, ctx) => {
+    const refuse = (path: string[], message: string): void =>
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path, message })
+    if (cfg.default === 'allow' && cfg.network.default !== 'deny') {
+      refuse(['default'], '"allow" needs network.default: "deny"')
+    }
+    if (cfg.default === 'allow' && getPlatform() !== 'macos') {
+      refuse(['default'], '"allow" is supported on macOS only')
+    }
+    if (cfg.filesystem.default === 'allow' && getPlatform() === 'windows') {
+      refuse(['filesystem', 'default'], '"allow" is not supported on Windows')
+    }
+
     // filesystem.disabled drops every filesystem rule, the credential file
     // denies included (getFsReadConfig, getFsWriteConfig and
     // computeWindowsFsAccessSet all short-circuit on it), so an inert deny

@@ -1,17 +1,21 @@
 import { describe, it, expect } from 'bun:test'
 import { spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { type AddressInfo, createServer } from 'node:net'
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
 import { isMacOS } from '../helpers/platform.js'
 
 function runInSandbox(
   pythonCode: string,
   allowLocalBinding: boolean,
+  allowLocalPorts?: number[],
 ): ReturnType<typeof spawnSync> {
   const command = `python3 -c "${pythonCode}"`
   const wrappedCommand = wrapCommandWithSandboxMacOS({
     command,
     needsNetworkRestriction: true,
     allowLocalBinding,
+    allowLocalPorts,
     readConfig: undefined,
     writeConfig: undefined,
   })
@@ -114,6 +118,28 @@ describe.if(isMacOS)('macOS Seatbelt allowLocalBinding', () => {
       const result = runInSandbox(bindIPv6DualStack('::ffff:127.0.0.1'), false)
 
       expect(result.status).not.toBe(0)
+    })
+
+    it('allowLocalPorts opens connecting to those ports alone', async () => {
+      const server = createServer().listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const { port } = server.address() as AddressInfo
+      const run = (code: string, ports: number[]) =>
+        runInSandbox(code, false, ports)
+      try {
+        expect(run(connectTCP('127.0.0.1', port), [port]).stdout).toContain(
+          'CONNECTED',
+        )
+        for (const result of [
+          run(connectTCP('127.0.0.1', port), [port - 1]),
+          run(connectTCP('1.1.1.1', 443), [443]),
+          run(bindIPv4('127.0.0.1'), [port]),
+        ]) {
+          expect(result.stderr).toContain('Operation not permitted')
+        }
+      } finally {
+        server.close()
+      }
     })
   })
 })
