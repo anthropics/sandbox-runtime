@@ -184,6 +184,23 @@ config rather than a weaker one — falling back would drop the file's
 said. The same goes for a file named with `--settings`, which must also
 exist.
 
+#### Checking settings without running a command
+
+```bash
+srt check-settings /path/to/srt-settings.json
+```
+
+Use this in CI or before starting an agent. The command requires an explicit,
+nonempty settings file and exits with status 0 only when it passes the current
+platform's configuration schema. It also rejects unknown keys, including
+misspelled keys in nested objects and array entries, naming their paths without
+printing settings values. Normal command execution and control-fd updates keep
+their existing handling of unknown keys.
+
+This is an offline configuration check: it does not start a sandbox, listen on
+ports, inspect credential contents, or check installed dependencies. Passing it
+does **not** establish that the host enforces the requested isolation.
+
 #### Updating the config while the command runs: `--control-fd`
 
 `--control-fd <fd>` reads config updates from a descriptor the caller has

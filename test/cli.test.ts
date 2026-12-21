@@ -50,6 +50,107 @@ function runCli(
 }
 
 describe('CLI', () => {
+  describe('check-settings', () => {
+    function checkSettings(content: string) {
+      const dir = mkdtempSync(join(tmpdir(), 'srt-check-settings-'))
+      const settingsPath = join(dir, 'settings.json')
+      writeFileSync(settingsPath, content)
+      try {
+        return runCli(['check-settings', settingsPath])
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+
+    const validConfig = {
+      network: { allowedDomains: [], deniedDomains: [] },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    }
+
+    test('validates without initializing a sandbox or checking dependencies', () => {
+      const result = checkSettings(
+        JSON.stringify({
+          ...validConfig,
+          bwrapPath: join(tmpdir(), 'srt-nonexistent-bwrap'),
+          socatPath: join(tmpdir(), 'srt-nonexistent-socat'),
+          windows: {
+            srtWin: { path: join(tmpdir(), 'srt-nonexistent.exe') },
+          },
+        }),
+      )
+      expect(result.status).toBe(0)
+      expect(result.stdout).toContain('Settings are valid')
+      expect(result.stdout).toContain('not checked')
+      expect(result.stderr).toBe('')
+    })
+
+    test.each([
+      ['top-level', { ...validConfig, misspelled: true }, 'misspelled'],
+      [
+        'nested',
+        {
+          ...validConfig,
+          network: {
+            ...validConfig.network,
+            deniedResolvedAdresses: ['10.0.0.0/8'],
+          },
+        },
+        'network.deniedResolvedAdresses',
+      ],
+      [
+        'array entry',
+        {
+          ...validConfig,
+          credentials: {
+            envVars: [{ name: 'TEST_TOKEN', mode: 'deny', misspelled: true }],
+          },
+        },
+        'credentials.envVars.0.misspelled',
+      ],
+    ])('rejects unknown %s keys', (_label, config, key) => {
+      const result = checkSettings(JSON.stringify(config))
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain(key)
+      expect(result.stdout).not.toContain('Settings are valid')
+    })
+
+    test.each([
+      ['empty file', ' \n', 'is empty'],
+      ['invalid JSON', '{"secret": "FAKE_SECRET",', 'not valid JSON'],
+      [
+        'invalid schema',
+        JSON.stringify({
+          ...validConfig,
+          network: { ...validConfig.network, default: 'FAKE_SECRET' },
+        }),
+        'network.default',
+      ],
+    ])(
+      'refuses an %s without printing settings values',
+      (_label, content, error) => {
+        const result = checkSettings(content)
+        expect(result.status).toBe(1)
+        expect(result.stderr).toContain(error)
+        expect(result.stderr).not.toContain('FAKE_SECRET')
+        expect(result.stdout).not.toContain('Settings are valid')
+      },
+    )
+
+    test('requires an explicit existing file instead of using defaults', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'srt-check-missing-'))
+      try {
+        const missing = runCli(['check-settings', join(dir, 'missing.json')])
+        expect(missing.status).toBe(1)
+        expect(missing.stderr).toContain('does not exist')
+        const omitted = runCli(['check-settings'])
+        expect(omitted.status).toBe(1)
+        expect(omitted.stderr).toContain('missing required argument')
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  })
+
   describe('--version', () => {
     test('reports the version in the package manifest', () => {
       const manifest: { version: string } = JSON.parse(
