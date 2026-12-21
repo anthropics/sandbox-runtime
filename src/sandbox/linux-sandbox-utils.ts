@@ -26,6 +26,7 @@ import {
   properAncestors,
   nameLocation,
   getDangerousDirectories,
+  getDefaultWritePaths,
   workingDirectory,
 } from './sandbox-utils.js'
 import type {
@@ -428,47 +429,188 @@ function dotGitKindAt(dotGitPath: string): DotGitKind {
   }
 }
 
+function isDirectoryAt(dirPath: string): boolean {
+  try {
+    return fs.statSync(dirPath).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function isScannableMandatoryDenyRoot(root: string): boolean {
+  if (!root || root === '/' || root === path.parse(root).root) return false
+  if (root === '/dev' || root.startsWith('/dev/')) return false
+  return isDirectoryAt(root)
+}
+
+function dotGitDenyPathsAt(dir: string, allowGitConfig: boolean): string[] {
+  // Only the root's own: a .git file below a scanned root is git's to rewrite
+  // and remove (a checkout that recurses into submodules does).
+  const dotGitPath = path.resolve(dir, '.git')
+  const dotGit = dotGitKindAt(dotGitPath)
+
+  if (dotGit === DotGitKind.File) {
+    return [dotGitPath]
+  }
+  if (dotGit === DotGitKind.Directory) {
+    const denyPaths = [path.resolve(dir, '.git/hooks')]
+
+    // Git config conditionally blocked based on allowGitConfig setting
+    if (!allowGitConfig) {
+      denyPaths.push(path.resolve(dir, '.git/config'))
+    }
+
+    return denyPaths
+  }
+
+  return []
+}
+
+function mandatoryDenyPathsAt(dir: string, allowGitConfig: boolean): string[] {
+  // Note: Settings files are added at the callsite in sandbox-manager.ts
+  return [
+    // Dangerous files in root
+    ...DANGEROUS_FILES.map(f => path.resolve(dir, f)),
+    // Dangerous directories in root
+    ...getDangerousDirectories().map(d => path.resolve(dir, d)),
+    // Root's own .git (file pointer, or hooks and optionally config)
+    ...dotGitDenyPathsAt(dir, allowGitConfig),
+  ]
+}
+
+/**
+ * The normalized, literal directory roots that mandatory deny checks apply to:
+ * always `cwd`, plus any existing non-root, non-`/dev/` `allowWrite` roots.
+ * Returns both the roots to check directly (`scanRoots`) and the full set of
+ * normalized writable roots (`enclosingWriteRoots`, which keeps `'/'` so
+ * ancestor `.git` walks can recognize writable ancestors when `'/'` is allowed
+ * without scanning the entire root filesystem).
+ */
+function resolveMandatoryDenyRoots(
+  cwd: string,
+  allowWriteRoots: readonly string[] = [],
+): { scanRoots: string[]; enclosingWriteRoots: string[] } {
+  const scanRoots = new Set<string>()
+  const enclosingWriteRoots = new Set<string>()
+
+  if (isScannableMandatoryDenyRoot(cwd)) {
+    scanRoots.add(cwd)
+  }
+
+  // Default sandbox convenience paths (/tmp/claude, ~/.npm/_logs,
+  // ~/.claude/debug) are injected automatically by getFsWriteConfig() and are
+  // not user workspace roots; skip them unless cwd itself points there.
+  const defaultRoots = new Set<string>()
+  for (const p of getDefaultWritePaths()) {
+    const normalized = normalizePathForSandbox(p, { literal: true })
+    const root = normalized === '' ? '' : normalized.replace(/\/+$/, '') || '/'
+    if (root) defaultRoots.add(root)
+  }
+
+  for (const rawRoot of allowWriteRoots) {
+    const normalized = normalizePathForSandbox(rawRoot, { literal: true })
+    const root = normalized === '' ? '' : normalized.replace(/\/+$/, '') || '/'
+    if (!root || root === '/dev' || root.startsWith('/dev/')) {
+      continue
+    }
+    if (defaultRoots.has(root)) {
+      continue
+    }
+    enclosingWriteRoots.add(root)
+    if (isScannableMandatoryDenyRoot(root)) {
+      scanRoots.add(root)
+    }
+  }
+
+  return {
+    scanRoots: [...scanRoots],
+    enclosingWriteRoots: [...enclosingWriteRoots],
+  }
+}
+
+/**
+ * Check ancestors of every checked root up to any enclosing `allowWrite` root
+ * for an existing `.git` file or directory. This catches parent repositories
+ * when `cwd` (or another root) starts in a subdirectory — including ones
+ * deeper than ripgrep's `maxDepth` or under `allowWrite: ['/']` where the
+ * root itself is not scanned — without creating absent dotfile stubs on
+ * ancestor directories.
+ */
+function collectAncestorDotGitDenies(
+  roots: readonly string[],
+  enclosingWriteRoots: readonly string[],
+  allowGitConfig: boolean,
+): string[] {
+  if (enclosingWriteRoots.length === 0) return []
+  const denyPaths: string[] = []
+  const seenAncestors = new Set<string>()
+
+  for (const root of roots) {
+    let current = root
+    for (
+      let ancestor = path.dirname(current);
+      ancestor !== current;
+      current = ancestor, ancestor = path.dirname(current)
+    ) {
+      if (ancestor === '/' || ancestor === path.parse(ancestor).root) {
+        break
+      }
+      if (!enclosingWriteRoots.some(w => isAtOrUnder(ancestor, w))) {
+        break
+      }
+      if (seenAncestors.has(ancestor)) continue
+      seenAncestors.add(ancestor)
+      denyPaths.push(...dotGitDenyPathsAt(ancestor, allowGitConfig))
+    }
+  }
+
+  return denyPaths
+}
+
 /**
  * The part of the mandatory deny set that follows from the cwd alone: the
  * dangerous files and directories resolved against it, plus `.git/hooks` and
  * (unless the caller allows git config) `.git/config`, or a `.git` that is a
  * file.
+ * {@link linuxGetStaticMandatoryDenyPaths} extends this to all literal
+ * `allowWrite` roots and ancestor `.git` directories, and
  * {@link linuxGetMandatoryDenyPaths} adds the nested matches its ripgrep scan
- * finds on top of these. Split out so a consumer that must not scan — the
- * violation monitor, which needs the same denies to judge a write bwrap
- * refuses — reads the same definition rather than a copy of it.
+ * finds on top of these.
  */
 export function linuxGetCwdMandatoryDenyPaths(
   allowGitConfig = false,
 ): string[] {
-  const cwd = process.cwd()
-  // Note: Settings files are added at the callsite in sandbox-manager.ts
-  const denyPaths = [
-    // Dangerous files in CWD
-    ...DANGEROUS_FILES.map(f => path.resolve(cwd, f)),
-    // Dangerous directories in CWD
-    ...getDangerousDirectories().map(d => path.resolve(cwd, d)),
-  ]
+  return mandatoryDenyPathsAt(process.cwd(), allowGitConfig)
+}
 
-  // Only the cwd's own: a .git file below it is git's to rewrite and remove
-  // (a checkout that recurses into submodules does).
-  const dotGitPath = path.resolve(cwd, '.git')
-  const dotGit = dotGitKindAt(dotGitPath)
-
-  if (dotGit === DotGitKind.File) {
-    denyPaths.push(dotGitPath)
+/**
+ * The non-scanning part of the mandatory deny set across `cwd`, every literal
+ * directory root in `allowWriteRoots` (skipping `'/'` and `/dev/`), and any
+ * writable ancestor directory holding a `.git` file or directory. Split out so
+ * a consumer that must not scan — the violation monitor, which needs the same
+ * denies to judge a write bwrap refuses — reads the same definition rather than
+ * a copy of it.
+ */
+export function linuxGetStaticMandatoryDenyPaths(
+  allowGitConfig = false,
+  allowWriteRoots: readonly string[] = [],
+): string[] {
+  const { scanRoots, enclosingWriteRoots } = resolveMandatoryDenyRoots(
+    process.cwd(),
+    allowWriteRoots,
+  )
+  const denyPaths: string[] = []
+  for (const root of scanRoots) {
+    denyPaths.push(...mandatoryDenyPathsAt(root, allowGitConfig))
   }
-  if (dotGit === DotGitKind.Directory) {
-    // Git hooks always blocked for security
-    denyPaths.push(path.resolve(cwd, '.git/hooks'))
-
-    // Git config conditionally blocked based on allowGitConfig setting
-    if (!allowGitConfig) {
-      denyPaths.push(path.resolve(cwd, '.git/config'))
-    }
-  }
-
-  return denyPaths
+  denyPaths.push(
+    ...collectAncestorDotGitDenies(
+      scanRoots,
+      enclosingWriteRoots,
+      allowGitConfig,
+    ),
+  )
+  return [...new Set(denyPaths)]
 }
 
 /**
@@ -536,14 +678,18 @@ export function unreadableDirectories(
 
 /**
  * Get mandatory deny paths using ripgrep (Linux only).
- * Uses a SINGLE ripgrep call with multiple glob patterns for efficiency.
- * With --max-depth limiting, this is fast enough to run on each command without memoization.
+ * Scans `cwd` and every literal directory root in `allowWriteRoots` (skipping
+ * `'/'` and `/dev/`), using one ripgrep call per root with multiple glob
+ * patterns for efficiency. With --max-depth limiting, this is fast enough to
+ * run on each command without memoization.
+ * Exported for testing.
  */
-async function linuxGetMandatoryDenyPaths(
+export async function linuxGetMandatoryDenyPaths(
   ripgrepConfig: RipgrepConfig = { command: 'rg' },
   maxDepth: number = DEFAULT_MANDATORY_DENY_SEARCH_DEPTH,
   allowGitConfig = false,
   abortSignal?: AbortSignal,
+  allowWriteRoots: readonly string[] = [],
 ): Promise<string[]> {
   const cwd = process.cwd()
   // Use provided signal or create a fallback controller
@@ -551,9 +697,23 @@ async function linuxGetMandatoryDenyPaths(
   const signal = abortSignal ?? fallbackController.signal
   const dangerousDirectories = getDangerousDirectories()
 
-  const denyPaths = linuxGetCwdMandatoryDenyPaths(allowGitConfig)
+  const { scanRoots, enclosingWriteRoots } = resolveMandatoryDenyRoots(
+    cwd,
+    allowWriteRoots,
+  )
+  const denyPaths: string[] = []
+  for (const root of scanRoots) {
+    denyPaths.push(...mandatoryDenyPathsAt(root, allowGitConfig))
+  }
+  denyPaths.push(
+    ...collectAncestorDotGitDenies(
+      scanRoots,
+      enclosingWriteRoots,
+      allowGitConfig,
+    ),
+  )
 
-  // Build iglob args for all patterns in one ripgrep call
+  // Build iglob args for all patterns in one ripgrep call per root
   const iglobArgs: string[] = []
   for (const fileName of DANGEROUS_FILES) {
     iglobArgs.push('--iglob', fileName)
@@ -562,60 +722,13 @@ async function linuxGetMandatoryDenyPaths(
     iglobArgs.push('--iglob', `**/${dirName}/**`)
   }
   // Git hooks always blocked in nested repos. A repository is known by its
-  // HEAD, so that its hooks are denied before there are any.
+  // HEAD, so that its hooks (and, unless allowGitConfig is set, its config)
+  // are denied before there are any.
   iglobArgs.push('--iglob', '**/.git/hooks/**', '--iglob', '**/.git/HEAD')
 
   // Git config conditionally blocked in nested repos
   if (!allowGitConfig) {
     iglobArgs.push('--iglob', '**/.git/config')
-  }
-
-  // Single ripgrep call to find all dangerous paths in subdirectories
-  // Limit depth for performance - deeply nested dangerous files are rare
-  // and the security benefit doesn't justify the traversal cost
-  //
-  // ripgrep lists files, and its depth is the file's. `sub/.vscode/x` and
-  // `sub/.git/config` lie at `maxDepth`; `sub/.git/hooks/pre-commit`, of the
-  // same directory, one level further down.
-  let matches: string[] = []
-  try {
-    matches = await ripGrep(
-      [
-        '--files',
-        '--hidden',
-        // INVARIANT: no file decides what is listed. An ignore file that names
-        // a directory hides all beneath it, and a configuration file can add
-        // any flag; both are files in or above the tree.
-        '--no-ignore',
-        '--no-config',
-        // Into a pipe ripgrep writes by the block, and killed it drops the
-        // block: it would have listed nothing.
-        '--line-buffered',
-        '--max-depth',
-        String(maxDepth + 1),
-        ...iglobArgs,
-        '-g',
-        '!**/node_modules/**',
-      ],
-      cwd,
-      signal,
-      ripgrepConfig,
-    )
-  } catch (error) {
-    // Stopped, it found nothing: the caller must not be handed a command
-    // without the denies it would have found.
-    signal.throwIfAborted()
-    // INVARIANT: what ripgrep listed counts, however it ended. It exits 2 if
-    // there was a directory it could not read, having listed the rest, and is
-    // killed after ten seconds. What it had not come to by then is not denied.
-    if (error instanceof RipgrepError) {
-      matches = error.listed
-      // A read-only bind also keeps the command from giving the mode back.
-      denyPaths.push(...unreadableDirectories(error.stderr, cwd, maxDepth))
-    }
-    logForDebugging(`[Sandbox] ripgrep scan failed: ${error}`, {
-      level: 'warn',
-    })
   }
 
   // The names a match can lie under, by path component.
@@ -625,34 +738,89 @@ async function linuxGetMandatoryDenyPaths(
     '.git/config',
     '.git/HEAD',
   ].map(name => normalizeCaseForComparison(name).split('/'))
-  for (const match of matches) {
-    const segments = path
-      .relative(cwd, path.resolve(cwd, match))
-      .split(path.sep)
-    const lower = segments.map(normalizeCaseForComparison)
-    // Where the dangerous name begins and how long it is: the first of
-    // `directoryNames` on the way down, else the file itself.
-    let at = segments.length - 1
-    let length = 1
-    // How deep the directory holding the name, `at`, may lie. One level less
-    // for `directoryNames`, all alike: each costs mounts that keep what holds
-    // it from being renamed or removed, and bwrap's start grows with them.
-    let deepest = maxDepth - 1
-    search: for (let i = 0; i < lower.length; i++) {
-      for (const name of directoryNames) {
-        if (name.every((component, k) => lower[i + k] === component)) {
-          at = i
-          length = name.length
-          deepest = maxDepth - 2
-          break search
+
+  const rgArgs = [
+    '--files',
+    '--hidden',
+    // INVARIANT: no file decides what is listed. An ignore file that names
+    // a directory hides all beneath it, and a configuration file can add
+    // any flag; both are files in or above the tree.
+    '--no-ignore',
+    '--no-config',
+    // Into a pipe ripgrep writes by the block, and killed it drops the
+    // block: it would have listed nothing.
+    '--line-buffered',
+    // Limit depth for performance - deeply nested dangerous files are rare
+    // and the security benefit doesn't justify the traversal cost.
+    // ripgrep lists files, and its depth is the file's. `sub/.vscode/x` and
+    // `sub/.git/config` lie at `maxDepth`; `sub/.git/hooks/pre-commit`, of the
+    // same directory, one level further down.
+    '--max-depth',
+    String(maxDepth + 1),
+    ...iglobArgs,
+    '-g',
+    '!**/node_modules/**',
+  ]
+
+  for (const root of scanRoots) {
+    let matches: string[] = []
+    try {
+      matches = await ripGrep(rgArgs, root, signal, ripgrepConfig)
+    } catch (error) {
+      // Stopped, it found nothing: the caller must not be handed a command
+      // without the denies it would have found.
+      signal.throwIfAborted()
+      // INVARIANT: what ripgrep listed counts, however it ended. It exits 2 if
+      // there was a directory it could not read, having listed the rest, and is
+      // killed after ten seconds. What it had not come to by then is not denied.
+      if (error instanceof RipgrepError) {
+        matches = error.listed
+        // A read-only bind also keeps the command from giving the mode back.
+        denyPaths.push(...unreadableDirectories(error.stderr, root, maxDepth))
+      }
+      logForDebugging(`[Sandbox] ripgrep scan failed: ${error}`, {
+        level: 'warn',
+      })
+    }
+
+    for (const match of matches) {
+      const segments = path
+        .relative(root, path.resolve(root, match))
+        .split(path.sep)
+      const lower = segments.map(normalizeCaseForComparison)
+      // Where the dangerous name begins and how long it is: the first of
+      // `directoryNames` on the way down, else the file itself.
+      let at = segments.length - 1
+      let length = 1
+      // How deep the directory holding the name, `at`, may lie. One level less
+      // for `directoryNames`, all alike: each costs mounts that keep what holds
+      // it from being renamed or removed, and bwrap's start grows with them.
+      let deepest = maxDepth - 1
+      search: for (let i = 0; i < lower.length; i++) {
+        for (const name of directoryNames) {
+          if (name.every((component, k) => lower[i + k] === component)) {
+            at = i
+            length = name.length
+            deepest = maxDepth - 2
+            break search
+          }
         }
       }
+      if (at > deepest) continue
+      const found = segments.slice(0, at + length)
+      if (lower[at] === '.git' && lower[at + 1] === 'head') {
+        found[at + 1] = 'hooks'
+        denyPaths.push(path.join(root, ...found))
+        // Also reserve .git/config when absent so a sandboxed process cannot
+        // create it (e.g. setting core.hooksPath) inside a writable .git dir.
+        if (!allowGitConfig) {
+          found[at + 1] = 'config'
+          denyPaths.push(path.join(root, ...found))
+        }
+        continue
+      }
+      denyPaths.push(path.join(root, ...found))
     }
-    if (at > deepest) continue
-    const found = segments.slice(0, at + length)
-    if (lower[at] === '.git' && lower[at + 1] === 'head')
-      found[at + 1] = 'hooks'
-    denyPaths.push(path.join(cwd, ...found))
   }
 
   return [...new Set(denyPaths)]
@@ -2606,6 +2774,35 @@ async function generateFilesystemArgs(
     }
     // Deny writes within allowed paths (user-specified + mandatory denies)
     const configuredDenyPaths = writeConfig.denyWithinAllow || []
+    // An allowWrite root strictly beneath an existing configured deny directory
+    // is already buried read-only by that directory's bind (even when veto (i)
+    // marks that directory unsafe for stub-skipping because a denyRead tmpfs
+    // sits between them). Adding absent mandatory-deny stubs under it would
+    // make bwrap fail at startup trying to create mount points on a read-only
+    // mount.
+    const configuredDenyDirs: string[] = []
+    for (const pathPattern of configuredDenyPaths) {
+      const rawPath = normalizePathForSandbox(pathPattern, { literal: true })
+      if (rawPath.startsWith('/dev/')) continue
+      const resolvedPath = resolveSymlinkedDenyPath(
+        rawPath,
+        configuredDenyPaths,
+      )
+      if (
+        resolvedPath !== null &&
+        !resolvedPath.startsWith('/dev/') &&
+        !findSymlinkInPath(resolvedPath, allowedWritePaths) &&
+        isDirectoryAt(resolvedPath)
+      ) {
+        configuredDenyDirs.push(resolvedPath)
+      }
+    }
+    const mandatoryDenyRoots = allowedWritePaths.filter(
+      allowedPath =>
+        !configuredDenyDirs.some(denyDir =>
+          isStrictlyUnder(allowedPath, denyDir),
+        ),
+    )
     const denyPaths = [
       ...configuredDenyPaths,
       ...(writeConfig.allowByDefault
@@ -2615,6 +2812,7 @@ async function generateFilesystemArgs(
             mandatoryDenySearchDepth,
             allowGitConfig,
             abortSignal,
+            mandatoryDenyRoots,
           )),
     ]
     // INVARIANT: one plan, one working directory. A relative entry is resolved

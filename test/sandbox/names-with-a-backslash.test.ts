@@ -204,7 +204,7 @@ describe.if(canRun)('a rule on a name that holds a backslash', () => {
         'pro\\ject/plain',
         'pro/ject/.bashrc',
       ]),
-    ).toEqual(['pro\\ject/plain', 'pro/ject/.bashrc'])
+    ).toEqual(['pro\\ject/plain'])
   }, 60_000)
 
   it('keeps a shell start-up file in a directory with such a name, beneath the working directory, read-only', async () => {

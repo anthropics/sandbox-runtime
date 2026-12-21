@@ -8,6 +8,10 @@ import {
   cleanupBwrapMountPoints,
 } from '../../src/sandbox/linux-sandbox-utils.js'
 import { isLinux } from '../helpers/platform.js'
+import {
+  DANGEROUS_FILES,
+  getDangerousDirectories,
+} from '../../src/sandbox/sandbox-utils.js'
 import { countMounts, mountsOf } from '../helpers/bwrap-argv.js'
 import { bwrapCanNamespace } from '../helpers/bwrap-namespace.js'
 
@@ -208,7 +212,13 @@ describe.if(isLinux)('A placeholder where no mount point can be made', () => {
         expect(result.stdout).toBe('BOOTED\n')
         expect(result.stderr).toMatch(/mv: .*busy/)
         expect(result.stderr).toMatch(/rmdir: .*busy/)
-        expect(fs.readdirSync(ROOT).sort()).toEqual(['dir', 'new'])
+        const mandatoryTopLevelNames = [
+          ...DANGEROUS_FILES,
+          ...new Set(getDangerousDirectories().map(d => d.split('/')[0]!)),
+        ]
+        expect(fs.readdirSync(ROOT).sort()).toEqual(
+          [...mandatoryTopLevelNames, 'dir', 'new'].sort(),
+        )
       },
     )
 
@@ -623,7 +633,10 @@ describe.if(isLinux)('A placeholder where no mount point can be made', () => {
 
     await wrap([join(DIR, 'absent', 'a'), join(DIR, 'absent', 'b', 'c')])
 
-    expect(opened).toEqual([DIR])
+    // DIR is opened once for the two configured deny paths sharing DIR/absent;
+    // ROOT is also opened for its own absent mandatory-deny placeholders.
+    expect(opened.filter(p => p === DIR)).toEqual([DIR])
+    expect(opened.every(p => p === DIR || p === ROOT)).toBe(true)
   })
 
   describe.if(UNPRIVILEGED)('in directories of another user', () => {

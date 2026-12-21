@@ -18,7 +18,11 @@ import {
   cleanupBwrapMountPoints,
 } from '../../src/sandbox/linux-sandbox-utils.js'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
-import { isAtOrUnder } from '../../src/sandbox/sandbox-utils.js'
+import {
+  DANGEROUS_FILES,
+  getDangerousDirectories,
+  isAtOrUnder,
+} from '../../src/sandbox/sandbox-utils.js'
 import { isLinux } from '../helpers/platform.js'
 import { countMounts, lastMountAt, mountsOf } from '../helpers/bwrap-argv.js'
 import { bwrapCanNamespace } from '../helpers/bwrap-namespace.js'
@@ -37,6 +41,11 @@ describe.if(isLinux)('Deny binds under a read-only denied directory', () => {
   let FILE: string // existing file under PROJ/sub
 
   const savedCwd = process.cwd()
+
+  const MANDATORY_TOP_LEVEL_NAMES = [
+    ...DANGEROUS_FILES,
+    ...new Set(getDangerousDirectories().map(d => d.split('/')[0]!)),
+  ].sort()
 
   const BWRAP_CAN_NAMESPACE = bwrapCanNamespace()
 
@@ -1068,9 +1077,18 @@ describe.if(isLinux)('Deny binds under a read-only denied directory', () => {
     it('mounts nothing for a deny that meets no allowed write path', async () => {
       const command = await wrap([join(AREA, 'other'), PROJ], [], [PROJ + '2'])
 
-      expect(mountsOf(command).filter(mount => mount.includes(AREA))).toEqual([
-        `--bind ${PROJ}2 ${PROJ}2`,
-      ])
+      const areaMounts = mountsOf(command).filter(mount => mount.includes(AREA))
+      expect(areaMounts).toContain(`--bind ${PROJ}2 ${PROJ}2`)
+      // Only proj2's own mandatory denies may appear alongside its bind;
+      // neither `other` nor `proj` may be mounted.
+      for (const mount of areaMounts) {
+        if (mount === `--bind ${PROJ}2 ${PROJ}2`) continue
+        expect(mount).toContain(`${PROJ}2/`)
+        expect(mount).not.toContain(join(AREA, 'other'))
+      }
+      expect(areaMounts.filter(m => m.startsWith('--ro-bind '))).toHaveLength(
+        MANDATORY_TOP_LEVEL_NAMES.length,
+      )
     })
 
     it('names the deny and the allowed write path beneath it', async () => {
@@ -1349,7 +1367,14 @@ describe.if(isLinux)('Deny binds under a read-only denied directory', () => {
 
           // A mount point stays on the host until the clean-up, empty.
           expect(readdirSync(SUB).sort()).toEqual(
-            covered ? ['settings.json'] : ['.secret', 'new', 'settings.json'],
+            covered
+              ? ['settings.json']
+              : [
+                  ...MANDATORY_TOP_LEVEL_NAMES,
+                  '.secret',
+                  'new',
+                  'settings.json',
+                ].sort(),
           )
           if (!covered) expect(readFileSync(absent, 'utf8')).toBe('')
           SandboxManager.cleanupAfterCommand()
@@ -1497,9 +1522,16 @@ describe.if(isLinux)('Deny binds under a read-only denied directory', () => {
       it('mounts each of them once with no write deny above', async () => {
         const mounts = mountsOf(await wrapAll([]))
 
-        expect(mounts.filter(m => m.includes(PROJ)).sort()).toEqual(
-          [`--bind ${SUB} ${SUB}`, ...readSection()].sort(),
+        const projMounts = mounts.filter(m => m.includes(PROJ))
+        const mandatorySubMounts = projMounts.filter(m =>
+          MANDATORY_TOP_LEVEL_NAMES.some(name => m.endsWith(` ${SUB}/${name}`)),
         )
+        expect(mandatorySubMounts).toHaveLength(
+          MANDATORY_TOP_LEVEL_NAMES.length,
+        )
+        expect(
+          projMounts.filter(m => !mandatorySubMounts.includes(m)).sort(),
+        ).toEqual([`--bind ${SUB} ${SUB}`, ...readSection()].sort())
       })
 
       it.skipIf(!BWRAP_CAN_NAMESPACE).each([
