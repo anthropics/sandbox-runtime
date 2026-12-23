@@ -1384,3 +1384,6 @@ Users should be aware of potential risks that come from allowing broad domains l
 **Future improvements:**
 
 - **Proxychains support**: Add support for `proxychains` with `LD_PRELOAD` on Linux to intercept network calls at a lower level, making bypass more difficult
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-M5 -->
