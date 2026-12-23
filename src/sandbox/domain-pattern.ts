@@ -14,7 +14,9 @@ import { canonicalizeHost, stripBrackets } from './parent-proxy.js'
 /** Drop an IPv6 zone id from an IP-literal entry; matching ignores zones. */
 function dropZone(host: string): string {
   const pct = host.indexOf('%')
-  return pct === -1 ? host : host.slice(0, pct)
+  if (pct === -1) return host
+  const base = host.slice(0, pct)
+  return isIP(base) === 6 ? base : host
 }
 
 /**
@@ -163,7 +165,8 @@ export function ipLiteralRules(
 ): Array<{ range: string; port?: number }> {
   return entries.flatMap(entry => {
     const { hostPattern, port } = splitDomainPatternPort(entry)
-    return isIP(hostPattern) ? [{ range: hostPattern, port }] : []
+    const canonical = canonicalizeHost(hostPattern) ?? hostPattern
+    return isIP(canonical) ? [{ range: canonical, port }] : []
   })
 }
 
@@ -190,14 +193,17 @@ export function matchesDomainPattern(
   hostname: string,
   pattern: string,
 ): boolean {
-  const h = hostname.toLowerCase()
+  const h = canonicalizeHost(hostname) ?? hostname.toLowerCase()
   if (pattern === '*') return true
   if (pattern.startsWith('*.')) {
-    if (isIP(stripBrackets(h))) return false
-    const baseDomain = pattern.substring(2).toLowerCase()
+    if (h.includes('%') || isIP(stripBrackets(h))) return false
+    const rawBase = pattern.substring(2)
+    const baseDomain = canonicalizeHost(rawBase) ?? rawBase.toLowerCase()
     return h.endsWith('.' + baseDomain)
   }
-  return h === pattern.toLowerCase()
+  const barePattern = dropZone(stripBrackets(pattern))
+  const p = canonicalizeHost(barePattern) ?? pattern.toLowerCase()
+  return h === p
 }
 
 /**
@@ -240,10 +246,14 @@ export function isInjectHostCoveredByAllowedDomains(
   if (!injectHost.startsWith('*.')) {
     return allowedHosts.some(p => matchesDomainPattern(injectHost, p))
   }
-  const injectBase = injectHost.slice(2).toLowerCase()
+  const rawInjectBase = injectHost.slice(2)
+  const injectBase =
+    canonicalizeHost(rawInjectBase) ?? rawInjectBase.toLowerCase()
   return allowedHosts.some(p => {
     if (!p.startsWith('*.')) return false
-    const allowedBase = p.slice(2).toLowerCase()
+    const rawAllowedBase = p.slice(2)
+    const allowedBase =
+      canonicalizeHost(rawAllowedBase) ?? rawAllowedBase.toLowerCase()
     return injectBase === allowedBase || injectBase.endsWith('.' + allowedBase)
   })
 }

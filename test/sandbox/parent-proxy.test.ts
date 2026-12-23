@@ -422,4 +422,15 @@ describe('parent-proxy: canonicalizeHost', () => {
   test('returns undefined for garbage', () => {
     expect(canonicalizeHost('not a host')).toBeUndefined()
   })
+
+  test('rejects inputs carrying non-host URL components', () => {
+    expect(canonicalizeHost('')).toBeUndefined()
+    expect(canonicalizeHost('example.com:80')).toBeUndefined()
+    expect(canonicalizeHost('example.com:443')).toBeUndefined()
+    expect(canonicalizeHost('evil@example.com')).toBeUndefined()
+    expect(canonicalizeHost('example.com/path')).toBeUndefined()
+    expect(canonicalizeHost('example.com?query=1')).toBeUndefined()
+    expect(canonicalizeHost('example.com#frag')).toBeUndefined()
+    expect(canonicalizeHost('[::1]junk')).toBeUndefined()
+  })
 })
