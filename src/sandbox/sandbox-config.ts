@@ -750,6 +750,16 @@ const networkRestrictionsSchema: z.ZodOptional<
 /**
  * Network configuration schema for validation
  */
+/**
+ * An IOKit class name as it appears inside an SBPL string literal. Restricting
+ * to identifier characters keeps a name from closing the literal or adding
+ * rules to the profile, and rules out wildcards and whitespace.
+ */
+const IokitClassNameSchema = z.string().regex(/^[A-Za-z_][A-Za-z0-9_.-]*$/, {
+  message:
+    'IOKit class names may contain only letters, digits, "_", "." and "-", and must not start with a digit, "." or "-".',
+})
+
 export const NetworkConfigSchema = z.object({
   default: z
     .literal('deny')
@@ -862,6 +872,18 @@ export const NetworkConfigSchema = z.object({
     .optional()
     .describe(
       'macOS only: Additional XPC/Mach service names to allow looking up. Supports trailing-wildcard prefix matching (e.g., "2BUA8C4S2C.com.1password.*"). Needed for tools like 1Password CLI, Playwright, or the iOS Simulator that communicate via XPC.',
+    ),
+  allowIokitRegistryEntryClass: z
+    .array(IokitClassNameSchema)
+    .optional()
+    .describe(
+      'macOS only: Additional IOKit registry entry classes that sandboxed commands may open (iokit-open). Exact class names only, no wildcards (e.g., "AGXDeviceUserClient"). Each entry grants a kernel driver interface, so list only what the workload needs.',
+    ),
+  allowIokitUserClientClass: z
+    .array(IokitClassNameSchema)
+    .optional()
+    .describe(
+      'macOS only: Additional IOKit user client classes that sandboxed commands may open (iokit-open). Exact class names only, no wildcards. Apple Silicon Metal needs "AGXDeviceUserClient" here plus "com.apple.MTLCompilerService" in allowMachLookup. Each entry grants a kernel driver interface, so list only what the workload needs.',
     ),
   httpProxyPort: z
     .number()

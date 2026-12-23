@@ -60,6 +60,8 @@ export interface MacOSSandboxParams {
   allowLocalBinding?: boolean
   allowLocalPorts?: number[]
   allowMachLookup?: string[]
+  allowIokitRegistryEntryClass?: string[]
+  allowIokitUserClientClass?: string[]
   readConfig: FsReadRestrictionConfig | undefined
   writeConfig: FsWriteRestrictionConfig | undefined
   /** Environment variable names to unset for the sandboxed child (env -u) */
@@ -1085,7 +1087,9 @@ function generateSandboxProfile({
   allowAllUnixSockets,
   allowLocalBinding,
   allowLocalPorts = [],
-  allowMachLookup,
+  allowMachLookup = [],
+  allowIokitRegistryEntryClass = [],
+  allowIokitUserClientClass = [],
   allowPty,
   allowGitConfig = false,
   enableWeakerNetworkIsolation = false,
@@ -1105,6 +1109,8 @@ function generateSandboxProfile({
   allowLocalBinding?: boolean
   allowLocalPorts?: number[]
   allowMachLookup?: string[]
+  allowIokitRegistryEntryClass?: string[]
+  allowIokitUserClientClass?: string[]
   allowPty?: boolean
   allowGitConfig?: boolean
   enableWeakerNetworkIsolation?: boolean
@@ -1206,7 +1212,24 @@ function generateSandboxProfile({
     '  (iokit-registry-entry-class "IOSurfaceRootUserClient")',
     '  (iokit-registry-entry-class "RootDomainUserClient")',
     '  (iokit-user-client-class "IOSurfaceSendRight")',
+    ...allowIokitRegistryEntryClass.map(
+      cls => `  (iokit-registry-entry-class ${escapePath(cls)})`,
+    ),
+    ...allowIokitUserClientClass.map(
+      cls => `  (iokit-user-client-class ${escapePath(cls)})`,
+    ),
     ')',
+    ...(allowMachLookup.includes('com.apple.MTLCompilerService')
+      ? [
+          '',
+          '; Metal compiles shaders at run time (MTLDevice newLibraryWithSource:,',
+          '; mx.fast.metal_kernel) by asking MTLCompilerService to write its caches',
+          '; in these two per-user Darwin cache directories, and issues it a',
+          '; sandbox extension for them. Only these two directories are opened.',
+          '(allow file-write* file-issue-extension',
+          '  (regex #"^/private/var/folders/[^/]+/[^/]+/C/(com\\.apple\\.metalfe|com\\.apple\\.gpuarchiver)(/|$)"))',
+        ]
+      : []),
     '',
     '; IOKit properties',
     '(allow iokit-get-properties)',
@@ -1506,6 +1529,8 @@ export function wrapCommandWithSandboxMacOS(
     allowLocalBinding,
     allowLocalPorts,
     allowMachLookup,
+    allowIokitRegistryEntryClass,
+    allowIokitUserClientClass,
     readConfig,
     writeConfig,
     unsetEnvVars,
@@ -1592,6 +1617,8 @@ export function wrapCommandWithSandboxMacOS(
     allowLocalBinding,
     allowLocalPorts,
     allowMachLookup,
+    allowIokitRegistryEntryClass,
+    allowIokitUserClientClass,
     allowPty,
     allowGitConfig,
     enableWeakerNetworkIsolation,

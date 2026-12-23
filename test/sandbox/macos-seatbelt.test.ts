@@ -1023,3 +1023,103 @@ describe.if(isMacOS)('macOS Seatbelt allowMachLookup', () => {
     expect(result.status).toBe(0)
   })
 })
+
+describe.if(isMacOS)('macOS Seatbelt allowIokit classes', () => {
+  const base = {
+    command: 'true',
+    needsNetworkRestriction: true,
+    readConfig: undefined,
+    writeConfig: undefined,
+  }
+
+  it('should emit no extra IOKit rules when unset', () => {
+    const wrapped = wrapCommandWithSandboxMacOS(base)
+    expect(wrapped).toContain(
+      '(iokit-registry-entry-class "IOSurfaceRootUserClient")',
+    )
+    expect(wrapped).not.toContain('AGXDeviceUserClient')
+    const rule = wrapped.match(/\(allow iokit-open[\s\S]*?\n\s*\)/)?.[0] ?? ''
+    expect(rule.match(/\((iokit-[a-z-]+) /g)?.length).toBe(3)
+  })
+
+  it('should emit configured classes inside the iokit-open rule', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      ...base,
+      allowMachLookup: ['com.apple.MTLCompilerService'],
+      allowIokitRegistryEntryClass: ['CustomEntryClass'],
+      allowIokitUserClientClass: ['AGXDeviceUserClient'],
+    })
+    const rule = wrapped.match(/\(allow iokit-open[\s\S]*?\n\s*\)/)?.[0] ?? ''
+    expect(rule).toContain('(iokit-registry-entry-class "CustomEntryClass")')
+    expect(rule).toContain('(iokit-user-client-class "AGXDeviceUserClient")')
+    expect(rule).toContain('(iokit-user-client-class "IOSurfaceSendRight")')
+    expect(wrapped).toContain(
+      '(allow mach-lookup (global-name "com.apple.MTLCompilerService"))',
+    )
+  })
+
+  it('should emit a profile sandbox-exec accepts', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      ...base,
+      allowIokitRegistryEntryClass: ['CustomEntryClass'],
+      allowIokitUserClientClass: ['AGXDeviceUserClient'],
+    })
+    const result = spawnSync(wrapped, {
+      shell: true,
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    expect(result.status).toBe(0)
+  })
+})
+
+describe.if(isMacOS)('macOS Seatbelt Metal shader cache', () => {
+  const base = {
+    command: 'true',
+    needsNetworkRestriction: true,
+    readConfig: undefined,
+    writeConfig: undefined,
+  }
+
+  it('should not open the Metal cache directories by default', () => {
+    expect(wrapCommandWithSandboxMacOS(base)).not.toContain('metalfe')
+    expect(
+      wrapCommandWithSandboxMacOS({
+        ...base,
+        allowMachLookup: ['com.example'],
+      }),
+    ).not.toContain('metalfe')
+  })
+
+  it('should open only metalfe and gpuarchiver when MTLCompilerService is allowed', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      ...base,
+      allowMachLookup: ['com.apple.MTLCompilerService'],
+    })
+    expect(wrapped).toContain('com\\.apple\\.metalfe|com\\.apple\\.gpuarchiver')
+    const rx = new RegExp(
+      '^/private/var/folders/[^/]+/[^/]+/C/(com\\.apple\\.metalfe|com\\.apple\\.gpuarchiver)(/|$)',
+    )
+    const dir = '/private/var/folders/fx/abc/C/'
+    expect(rx.test(dir + 'com.apple.metalfe/S1/x.pcm')).toBe(true)
+    expect(rx.test(dir + 'com.apple.gpuarchiver')).toBe(true)
+    expect(rx.test(dir + 'com.apple.metalfe.evil/x')).toBe(false)
+    expect(rx.test(dir + 'other/x')).toBe(false)
+    expect(rx.test('/private/var/folders/fx/abc/T/com.apple.metalfe/x')).toBe(
+      false,
+    )
+  })
+
+  it('should emit a profile sandbox-exec accepts', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      ...base,
+      allowMachLookup: ['com.apple.MTLCompilerService'],
+    })
+    const result = spawnSync(wrapped, {
+      shell: true,
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    expect(result.status).toBe(0)
+  })
+})

@@ -380,6 +380,48 @@ describe('Config Validation', () => {
     },
   )
 
+  test('should accept valid IOKit class names', () => {
+    const result = SandboxRuntimeConfigSchema.safeParse({
+      network: {
+        allowedDomains: [],
+        deniedDomains: [],
+        allowIokitRegistryEntryClass: ['AGXDeviceUserClient', '_Foo.bar-1'],
+        allowIokitUserClientClass: ['AGXDeviceUserClient'],
+      },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    })
+    expect(result.success).toBe(true)
+  })
+
+  const badIokitNames = [
+    '',
+    ' ',
+    'AGX Device',
+    'AGX*',
+    '*',
+    '1AGX',
+    '.AGX',
+    '-AGX',
+    'AGX\nDevice',
+    'AGX"',
+    'AGX\\',
+    '") (allow default',
+    'A) (allow file-write* (subpath "/"))',
+  ]
+
+  describe.each([
+    'allowIokitRegistryEntryClass',
+    'allowIokitUserClientClass',
+  ] as const)('%s', key => {
+    test.each(badIokitNames)('should reject %j', entry => {
+      const result = SandboxRuntimeConfigSchema.safeParse({
+        network: { allowedDomains: [], deniedDomains: [], [key]: [entry] },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+      })
+      expect(result.success).toBe(false)
+    })
+  })
+
   test('should use default ripgrep command when not specified', () => {
     const config = {
       network: {
