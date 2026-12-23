@@ -2673,7 +2673,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       'user',
       'status',
     ])
-    expect(spawnSpy.mock.calls[0][2]).toMatchObject({ windowsHide: true })
+    expect(spawnSpy.mock.calls[0][2]).toMatchObject({ detached: true })
   })
 
   it('getWindowsProfileReadStatus{,Async}: identical argv + identical result', async () => {

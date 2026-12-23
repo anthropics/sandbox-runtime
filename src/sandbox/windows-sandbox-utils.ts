@@ -827,7 +827,10 @@ function runSrtWin(args: string[], opts: RunOpts = {}): RunResult {
   const { exe, prependArgs } = opts.srtWin ?? resolveSrtWin()
   const r = spawnSync(exe, [...prependArgs, ...args], {
     encoding: 'utf8',
-    windowsHide: true,
+    // `detached` is `DETACHED_PROCESS` on Windows: no console and no
+    // `conhost.exe`. `windowsHide` is `CREATE_NO_WINDOW`, which still
+    // leaves a hidden console host under this broker process.
+    detached: true,
     timeout: opts.timeoutMs ?? 15_000,
     ...(opts.stdin !== undefined ? { input: opts.stdin } : {}),
   })
@@ -978,7 +981,8 @@ function runSrtWinAsync(
   const timeoutMs = opts.timeoutMs ?? 15_000
   return new Promise((resolve, reject) => {
     const child = spawn(exe, [...prependArgs, ...args], {
-      windowsHide: true,
+      // See `runSrtWin`: `DETACHED_PROCESS`, not `CREATE_NO_WINDOW`.
+      detached: true,
     })
     // Manual timer instead of spawn's `timeout` option so a timeout
     // is distinguishable from an external kill — parity with the
@@ -3868,7 +3872,7 @@ export async function grantWindowsProfileRead(
   const args = profileGrantArgs(opts)
   const timeoutMs = opts.timeoutMs ?? PROFILE_GRANT_TIMEOUT_MS
   const r = await new Promise<RunResult>((resolve, reject) => {
-    const child = spawn(exe, [...prependArgs, ...args], { windowsHide: true })
+    const child = spawn(exe, [...prependArgs, ...args], { detached: true })
     let timedOut = false
     const timer =
       timeoutMs > 0
