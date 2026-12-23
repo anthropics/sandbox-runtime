@@ -53,7 +53,7 @@ use windows::Win32::System::Services::{
     SERVICE_STATUS_CURRENT_STATE,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithLogonW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithLogonW, DETACHED_PROCESS,
     GetExitCodeProcess, INFINITE, LOGON_WITH_PROFILE, PROCESS_INFORMATION, ResumeThread,
     STARTF_USESTDHANDLES, STARTUPINFOW, WaitForMultipleObjects, WaitForSingleObject,
 };
@@ -534,7 +534,11 @@ pub fn spawn_runner(
             LOGON_WITH_PROFILE,
             PCWSTR(exe_w.as_ptr()),
             Some(PWSTR(cmdline_w.as_mut_ptr())),
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            // `DETACHED_PROCESS`: no console and no `conhost.exe`.
+            // `CREATE_NO_WINDOW` still allocates a hidden console, and
+            // that `conhost.exe` shows up under every `wfp verify` and
+            // sandboxed launch. Stdio stays on the pipe handles above.
+            CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_SUSPENDED,
             // `NULL` → seclogon builds the sandbox user's profile
             // env (with `LOGON_WITH_PROFILE`). The broker's PATH
             // and proxy vars travel via the spec's env_overlay.

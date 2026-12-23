@@ -21,7 +21,7 @@ use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
     CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
@@ -115,7 +115,7 @@ const MITIGATION_IMAGE_LOAD_NO_LOW_LABEL: u64 = 1u64 << 56;
 ///
 /// Called only from `srt-win runner` — this process is the
 /// `srt-sandbox` user (via `CreateProcessWithLogonW`), has NO
-/// console (broker spawned it `CREATE_NO_WINDOW`; stdio are
+/// console (broker spawned it `DETACHED_PROCESS`; stdio are
 /// pipes), and the child runs under a restricted token
 /// with `BUILTIN\Administrators` flipped deny-only (LUA shape).
 ///
@@ -244,7 +244,7 @@ pub fn run_lockdown(
 
     // 8) STARTUPINFOEXW. `STARTF_USESTDHANDLES` + the caller's std
     //    handles is load-bearing: the runner has NO console (the
-    //    broker spawned it with `CREATE_NO_WINDOW`; its stdio are the
+    //    broker spawned it with `DETACHED_PROCESS`; its stdio are the
     //    broker's pipes), so without an explicit `hStd*`
     //    wiring the child would try to allocate a conhost on the
     //    non-interactive desktop — which under the restricted token
@@ -274,12 +274,14 @@ pub fn run_lockdown(
             // to take effect (documented Vista-era quirk: with
             // FALSE the kernel ignores the attribute entirely).
             true,
-            // `CREATE_NO_WINDOW`: the runner has no console for the
-            // child to attach to.
+            // `DETACHED_PROCESS`: the runner has no console, and this
+            // keeps the child from allocating one. `CREATE_NO_WINDOW`
+            // would still start a hidden `conhost.exe`. Stdio is the
+            // explicit handle list above.
             CREATE_SUSPENDED
                 | CREATE_UNICODE_ENVIRONMENT
                 | EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_NO_WINDOW
+                | DETACHED_PROCESS
                 | breakaway,
             Some(env.as_mut_ptr() as *const c_void),
             // Inherit cwd.
