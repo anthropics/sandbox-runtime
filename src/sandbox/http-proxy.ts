@@ -64,6 +64,7 @@ import {
   openConnectTunnel,
   proxyAuthHeader,
   onUpstreamError,
+  relayEarlyHints,
   relayResponseHead,
   selectParentProxyUrl,
   shouldBypassParentProxy,
@@ -1437,6 +1438,10 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         )
       }
 
+      relayEarlyHints(proxyReq, res, {
+        stripResponseHeaders: options.stripResponseHeaders,
+        httpVersion: req.httpVersion,
+      })
       onUpstreamError(proxyReq, failUpstream)
 
       // Tear down the upstream request if the client goes away mid-flight.

@@ -64,6 +64,7 @@ import {
   type DirectRequestOptions,
   formatAuthority,
   onUpstreamError,
+  relayEarlyHints,
   relayResponseHead,
   stripHopByHop,
 } from './parent-proxy.js'
@@ -1359,6 +1360,10 @@ async function forwardUpstream(
     },
   )
 
+  relayEarlyHints(upstream, res, {
+    stripResponseHeaders: target.stripResponseHeaders,
+    httpVersion: req.httpVersion,
+  })
   onUpstreamError(upstream, err => failUpstream(err, upstream))
 
   res.on('close', () => upstream.destroy())
