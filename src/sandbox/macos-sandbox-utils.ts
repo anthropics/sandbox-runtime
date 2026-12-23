@@ -903,6 +903,7 @@ function moveBlockingFilters(entries: readonly PathEntry[]): Set<string> {
 function generateReadRules(
   resolved: ResolvedReadConfig | undefined,
   logTag: string,
+  denyExecOnReadDeny = false,
 ): string[] {
   if (!resolved) {
     return [`(allow file-read*)`]
@@ -913,21 +914,27 @@ function generateReadRules(
   // Start by allowing everything
   rules.push(`(allow file-read*)`)
 
+  // Share the filters across all three layers so execution follows the
+  // same exceptions and nested denies without duplicating paths in argv.
+  // The root and directory metadata exceptions below stay read-only.
+  const operations =
+    denyExecOnReadDeny && resolved.denies.length > 0
+      ? ['file-read*', 'process-exec', 'file-map-executable']
+      : ['file-read*']
+
   // Then deny specific paths
   const deniesRoot = resolved.denies.some(d => d.path === '/')
   const denyFilters = new Set(resolved.denies.map(denyPathFilter))
-  rules.push(...renderRule('deny', ['file-read*'], denyFilters, logTag))
+  rules.push(...renderRule('deny', operations, denyFilters, logTag))
 
   // Re-allow specific paths within denied regions (allowWithinDeny takes precedence)
   const allowFilters = new Set(resolved.allows.map(a => pathFilter(a)))
-  rules.push(...renderRule('allow', ['file-read*'], allowFilters, logTag))
+  rules.push(...renderRule('allow', operations, allowFilters, logTag))
 
   // Denies the allow block would otherwise win over (last-match-wins) land
   // here, after it. Must stay ahead of the file-read-metadata allow below.
   const late = lateReadDenyFilters(resolved)
-  rules.push(
-    ...renderRule('deny', ['file-read*'], new Set(late.filters), logTag),
-  )
+  rules.push(...renderRule('deny', operations, new Set(late.filters), logTag))
 
   // (subpath "/") — or a re-emitted `/*`-shaped glob — denies the root inode
   // itself; no allowWithinDeny entry covers "/", so dyld aborts before exec
@@ -1416,7 +1423,9 @@ function generateSandboxProfile({
         )
       : undefined
   profile.push('; File read')
-  profile.push(...generateReadRules(resolvedRead, logTag))
+  profile.push(
+    ...generateReadRules(resolvedRead, logTag, readConfig?.denyExecOnReadDeny),
+  )
   profile.push('')
 
   // Write rules

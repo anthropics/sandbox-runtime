@@ -560,6 +560,7 @@ Uses two different patterns:
 
 - `filesystem.denyRead` - Array of paths to deny read access. Empty array = full read access.
 - `filesystem.allowRead` - Array of paths to re-allow read access within denied regions (takes precedence over denyRead). **Note:** this is the opposite of write, where `denyWrite` takes precedence over `allowWrite`.
+- `filesystem.denyExecOnReadDeny` (macOS only, default `false`) - A program can still run when `denyRead` blocks reading its file. Set this to `true` to block execution and executable mappings wherever the read policy denies access, including files denied by credential rules. The same `allowRead` exceptions and more specific denies apply. Keep the shell and its required libraries accessible. This option has no effect when `filesystem.disabled` is `true`.
 
 **Write restrictions** (allow-only pattern) - all writes denied by default:
 
