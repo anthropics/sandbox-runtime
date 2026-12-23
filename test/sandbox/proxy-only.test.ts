@@ -452,6 +452,39 @@ describe('proxy-only mode with an external decider', () => {
     expect(s.proxy.listener.listening).toBe(false)
   })
 
+  test('close waits for a pending listen and stops the listener', async () => {
+    const p = startProxyOnly({
+      listen: { host: '127.0.0.1', port: 0 },
+      decider: fakeDecider([], () => 'end').streams,
+    })
+    // Keep the bind pending for a turn even on runtimes that listen synchronously.
+    const listen = p.listener.listen.bind(p.listener)
+    const spy = spyOn(p.listener, 'listen').mockImplementation((...args) => {
+      setImmediate(() => Reflect.apply(listen, p.listener, args))
+      return p.listener
+    })
+    cleanup.push(() => {
+      spy.mockRestore()
+      if (p.listener.listening) p.listener.close()
+    })
+
+    await p.decider.hello
+    expect(spy).toHaveBeenCalledTimes(1)
+    await Promise.all([p.close(), p.ready])
+    expect(p.listener.listening).toBe(false)
+  })
+
+  test('close settles even if the decider never sends its hello', async () => {
+    const p = startProxyOnly({
+      listen: { host: '127.0.0.1', port: 0 },
+      decider: { input: new PassThrough(), output: new PassThrough() },
+    })
+    await p.close()
+    // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+    await expect(p.ready).rejects.toThrow('decider unavailable')
+    expect(p.listener.listening).toBe(false)
+  })
+
   test('a handed fd the runtime cannot listen on fails the start (never a silent listener)', async () => {
     const d = fakeDecider([], () => allowWithCredential)
     const closed: string[] = []
