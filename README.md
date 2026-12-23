@@ -552,6 +552,22 @@ Unix sockets are **blocked by default** on both platforms.
 - **macOS**: Use `allowUnixSockets` to allow specific paths (e.g., `["/var/run/docker.sock"]`), or `allowAllUnixSockets: true` to allow all.
 - **Linux**: Blocking uses seccomp filters (x64/arm64 only). If seccomp isn't available, sockets are unrestricted and a warning is shown. Use `allowAllUnixSockets: true` to explicitly disable blocking.
 
+**Mach lookup** (macOS only): `network.allowMachLookup` lists extra Mach service names a command may look up. A trailing `*` matches a prefix (`com.example.*`). A name that is not listed is denied. `ignoreViolations` hides the log line and does not allow the lookup. `xcrun simctl` needs the three CoreSimulator services below. They run outside the sandbox, so they are not allowed by default. The last one is a prefix because its name ends in the CPU architecture (`SimLaunchHost-arm64`, `SimLaunchHost-x86_64`). Without it `simctl list runtimes` marks the runtime `unavailable`:
+
+```json
+{
+  "network": {
+    "allowMachLookup": [
+      "com.apple.CoreSimulator.CoreSimulatorService",
+      "com.apple.CoreSimulator.simdiskimaged",
+      "com.apple.CoreSimulator.SimLaunchHost-*"
+    ]
+  }
+}
+```
+
+With these, `simctl` lists runtimes and devices and boots a device. Other tools can still be denied a service of their own; the violation names it, and you add that name the same way.
+
 #### Filesystem Configuration
 
 Uses two different patterns:
