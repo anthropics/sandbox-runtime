@@ -11,6 +11,7 @@ import { isIPv4, isIPv6 } from 'node:net'
 import { stripBrackets } from './sandbox/parent-proxy.js'
 import { type ParentTunnel, readToken } from './sandbox/parent-tunnel.js'
 import {
+  DEFAULT_CREDENTIAL_PLACEMENTS,
   openFdStreams,
   readPemFromFd,
   startProxyOnly,
@@ -77,6 +78,10 @@ export async function runProxyCli(argv: string[]): Promise<void> {
     .option(
       '--parent-proxy-token-file <path>',
       'read a bearer token for --parent-proxy from this regular file, for each connection',
+    )
+    .option(
+      '--basic-credential-class <name...>',
+      'send credentials of these classes as HTTP Basic: their value is the base64 of user:password',
     )
     .option('-d, --debug', 'enable debug logging')
     .option(
@@ -155,6 +160,12 @@ export async function runProxyCli(argv: string[]): Promise<void> {
           : undefined,
       stripResponseHeaders: o.stripResponseHeader as string[] | undefined,
       plaintextHeaderSet: o.plaintextHeaderSet === true,
+      credentialPlacements: [
+        ...((o.basicCredentialClass as string[] | undefined) ?? []).map(
+          name => ({ class: name, scheme: 'basic' as const }),
+        ),
+        ...DEFAULT_CREDENTIAL_PLACEMENTS,
+      ],
       parentTunnel: parseParentTunnel(
         o.parentProxy as string | undefined,
         o.parentProxyTokenFile as string | undefined,

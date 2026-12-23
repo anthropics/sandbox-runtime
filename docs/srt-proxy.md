@@ -28,6 +28,7 @@ inherited file descriptors:
 | `--listen-any-interface`                  | Let `--listen` bind a non-loopback address. No effect on `--listen-fd`: the host owns that socket.                                                                                                                                                                                                                                                                                       |
 | `--parent-proxy <url>`                    | Send every allowed request through this `http://` or `https://` proxy, and none directly. See [Behind another proxy](#behind-another-proxy).                                                                                                                                                                                                                                             |
 | `--parent-proxy-token-file <path>`        | A regular file that holds a bearer token for that proxy, which must then be `https://` or on loopback.                                                                                                                                                                                                                                                                                   |
+| `--basic-credential-class <names...>`     | Credential classes that the proxy sends as HTTP Basic. Their values are the base64 of `user:password`. Every other class goes as a bearer token, except `github` to `github.com`.                                                                                                                                                                                                        |
 | `--debug`                                 | Log to stderr.                                                                                                                                                                                                                                                                                                                                                                           |
 | `--version`                               | Print one line on stdout, `srt-proxy <version>` (the package version, such as `1.2.3`), and exit 0. Given anywhere on the command line, it is all that happens: no other flag is read or checked, no descriptor is opened and nothing is bound. (`srt proxy --version` is answered by `srt` itself, with the version alone.)                                                             |
 
@@ -206,8 +207,10 @@ The decider answers with one of:
   class and `credential` carries the value; both or neither. Every
   credential header the client sent (`authorization`, `proxy-authorization`,
   `cookie`, `x-api-key`, in any spelling) is removed first. The value then
-  goes as `Authorization: Bearer <value>`, or where the host has configured
-  that class to go (for example HTTP Basic for a git transport).
+  goes as `Authorization: Bearer <value>`. A class named in
+  `--basic-credential-class` goes as `Authorization: Basic <value>` instead,
+  and its value is the base64 of `user:password`. A value of class `github`
+  for `github.com` goes as HTTP Basic with the user `x-access-token`.
 - **deny**: answer the client with `status` (400 to 599) and the optional
   `reason`. Nothing is dialled.
 - **need_body**: the decider wants the request body before deciding. The
