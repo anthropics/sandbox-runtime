@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
@@ -981,6 +981,106 @@ describe.if(isMacOS)('macOS Seatbelt Process Enumeration', () => {
     for (const pid of pids) {
       expect(parseInt(pid.trim(), 10)).toBeGreaterThan(0)
     }
+  })
+})
+
+describe.if(isMacOS)('macOS Seatbelt process-info', () => {
+  const TEST_DIR = join(tmpdir(), 'seatbelt-procinfo-' + Date.now())
+  const READER = join(TEST_DIR, 'read_procargs.py')
+  const MARKER = 'SRT_PROCINFO_MARKER_' + Date.now()
+  let outside: ChildProcess | undefined
+
+  // Reads KERN_PROCARGS2 of a pid and prints FOUND, ABSENT or ERR:<errno>.
+  // It prints whether the marker is present, never the data itself.
+  const readerSource = `
+import ctypes, ctypes.util, subprocess, sys, time
+libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+def procargs(pid):
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(1 << 20)
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+        return 'ERR:%d' % ctypes.get_errno()
+    return 'FOUND' if sys.argv[2].encode() in buf.raw[:size.value] else 'ABSENT'
+if sys.argv[1] == 'child':
+    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', sys.argv[2]])
+    time.sleep(0.5)
+    print('child', procargs(p.pid))
+    p.kill()
+else:
+    print('outside', procargs(int(sys.argv[1])))
+    n = libc.proc_listallpids(None, 0)
+    print('listpids', 'OK' if n > 0 else 'ERR')
+`
+
+  beforeAll(() => {
+    mkdirSync(TEST_DIR, { recursive: true })
+    writeFileSync(READER, readerSource)
+    // A process outside the sandbox, as the same user, with a marker in its
+    // arguments.
+    outside = spawn('python3', ['-c', 'import time; time.sleep(60)', MARKER], {
+      stdio: 'ignore',
+    })
+  })
+
+  afterAll(() => {
+    outside?.kill()
+    if (existsSync(TEST_DIR)) {
+      rmSync(TEST_DIR, { recursive: true, force: true })
+    }
+  })
+
+  // With no restriction at all the command is not wrapped, so ask for one.
+  function runReader(arg: string): string {
+    const wrappedCommand = wrapCommandWithSandboxMacOS({
+      command: `python3 ${READER} ${arg} ${MARKER}`,
+      needsNetworkRestriction: true,
+      readConfig: undefined,
+      writeConfig: undefined,
+    })
+    const result = spawnSync(wrappedCommand, {
+      shell: true,
+      encoding: 'utf8',
+      timeout: 10000,
+    })
+    expect(result.status).toBe(0)
+    return result.stdout
+  }
+
+  it('can read the outside process without the sandbox', () => {
+    const result = spawnSync(
+      'python3',
+      [READER, String(outside!.pid), MARKER],
+      { encoding: 'utf8', timeout: 10000 },
+    )
+    expect(result.stdout).toContain('outside FOUND')
+  })
+
+  it('should refuse reading the arguments of a process outside the sandbox', () => {
+    const out = runReader(String(outside!.pid))
+    expect(out).toContain('outside ERR:1') // EPERM
+    expect(out).not.toContain('outside FOUND')
+  })
+
+  it('should still list all process IDs (proc_listallpids)', () => {
+    expect(runReader(String(outside!.pid))).toContain('listpids OK')
+  })
+
+  it('should still read a process started inside the same sandbox', () => {
+    expect(runReader('child')).toContain('child FOUND')
+  })
+
+  it('should keep the deny and the same-sandbox allow together', () => {
+    const wrappedCommand = wrapCommandWithSandboxMacOS({
+      command: 'true',
+      needsNetworkRestriction: true,
+      readConfig: undefined,
+      writeConfig: undefined,
+    })
+    expect(wrappedCommand).toContain('(deny process-info*)')
+    expect(wrappedCommand).toContain(
+      '(allow process-info* (target same-sandbox))',
+    )
   })
 })
 
