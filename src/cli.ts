@@ -183,6 +183,31 @@ async function main(): Promise<void> {
     )
     .version(getPackageVersion())
 
+  program
+    .command('check-settings')
+    .description(
+      'Validate a settings file, including unknown keys, without starting a sandbox.',
+    )
+    .argument('<path>', 'settings file to validate')
+    .action((configPath: string) => {
+      const loaded = loadConfig(configPath, { strict: true })
+      if (loaded.kind === 'ok') {
+        console.log(
+          'Settings are valid for this platform. Sandbox dependencies and isolation were not checked.',
+        )
+        return
+      }
+
+      const reason =
+        loaded.kind === 'missing'
+          ? `${configPath} does not exist.`
+          : loaded.kind === 'empty'
+            ? `${configPath} is empty.`
+            : loaded.reason
+      console.error(`Error: ${reason}`)
+      process.exitCode = 1
+    })
+
   // ── Windows install/uninstall ─────────────────────────────────
   // Self-elevating one-shot install (one UAC prompt). Also
   // available programmatically as installWindowsSandbox().

@@ -79,6 +79,58 @@ describe('loadConfig', () => {
       result.kind === 'ok' && result.config.network.allowedDomains,
     ).toContain('example.com')
   })
+
+  it('should reject stripped keys only when strict checking is requested', () => {
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        network: {
+          allowedDomains: [],
+          deniedDomains: [],
+          deniedResolvedAdresses: ['10.0.0.0/8'],
+        },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+        credentials: {
+          envVars: [{ name: 'TEST_TOKEN', mode: 'deny', misspelled: true }],
+        },
+      }),
+    )
+
+    expect(loadConfig(configPath).kind).toBe('ok')
+    const result = loadConfig(configPath, { strict: true })
+    expect(result.kind).toBe('invalid')
+    if (result.kind === 'invalid') {
+      expect(result.reason).toContain('network.deniedResolvedAdresses')
+      expect(result.reason).toContain('credentials.envVars.0.misspelled')
+      expect(result.reason).not.toContain('10.0.0.0/8')
+      expect(result.reason).not.toContain('TEST_TOKEN')
+    }
+  })
+
+  it('should preserve record keys and accept schema defaults in strict mode', () => {
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        network: {
+          allowedDomains: [],
+          deniedDomains: ['example.com'],
+          deniedDomainReasons: { 'example.com': 'Not permitted' },
+        },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+        ignoreViolations: { '*': ['/some/path'] },
+        git: {},
+      }),
+    )
+
+    const result = loadConfig(configPath, { strict: true })
+    expect(result.kind).toBe('ok')
+    if (result.kind === 'ok') {
+      expect(result.config.git?.safeDirectories).toEqual([])
+      expect(result.config.network.deniedDomainReasons).toEqual({
+        'example.com': 'Not permitted',
+      })
+    }
+  })
 })
 
 describe('loadConfigFromString', () => {
