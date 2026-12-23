@@ -6,7 +6,7 @@
  * import, which a bundler embeds.
  */
 import pkg from '../package.json' with { type: 'json' }
-import { Command } from 'commander'
+import { Command, InvalidArgumentError } from 'commander'
 import { isIPv4, isIPv6 } from 'node:net'
 import { stripBrackets } from './sandbox/parent-proxy.js'
 import { type ParentTunnel, readToken } from './sandbox/parent-tunnel.js'
@@ -32,7 +32,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
     .option(
       '--listen-fd <fd>',
       'accept connections on this inherited listening socket',
-      v => parseInt(v, 10),
+      parseFd,
     )
     .option(
       '--listen <host:port>',
@@ -42,26 +42,26 @@ export async function runProxyCli(argv: string[]): Promise<void> {
       '--listen-any-interface',
       'let --listen bind a non-loopback address: the listener is unauthenticated and reachable from other hosts',
     )
-    .option('--decider-fd <fd>', 'bidirectional decider stream (a socket)', v =>
-      parseInt(v, 10),
+    .option(
+      '--decider-fd <fd>',
+      'bidirectional decider stream (a socket)',
+      parseFd,
     )
     .option(
       '--decider-in <fd>',
       'decider -> proxy stream (with --decider-out)',
-      v => parseInt(v, 10),
+      parseFd,
     )
     .option(
       '--decider-out <fd>',
       'proxy -> decider stream (with --decider-in)',
-      v => parseInt(v, 10),
+      parseFd,
     )
-    .option('--lifeline-fd <fd>', 'shut down when this stream ends', v =>
-      parseInt(v, 10),
-    )
+    .option('--lifeline-fd <fd>', 'shut down when this stream ends', parseFd)
     .option(
       '--ca-fd <fd>',
       'read the TLS-termination CA (key and certificate PEM) from this fd',
-      v => parseInt(v, 10),
+      parseFd,
     )
     .option(
       '--strip-response-header <name...>',
@@ -114,12 +114,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
       'a decider is required (--decider-fd, or --decider-in and --decider-out)',
     )
   let listen: { fd: number } | { host: string; port: number }
-  if (
-    typeof o.listenFd === 'number' &&
-    Number.isInteger(o.listenFd) &&
-    o.listenFd >= 0
-  )
-    listen = { fd: o.listenFd }
+  if (typeof o.listenFd === 'number') listen = { fd: o.listenFd }
   else if (typeof o.listen === 'string') {
     const i = o.listen.lastIndexOf(':')
     const rawHost = i < 0 ? '' : o.listen.slice(0, i)
@@ -234,4 +229,20 @@ export function isLoopbackHost(host: string): boolean {
   if (host.toLowerCase() === 'localhost') return true
   if (isIPv4(host)) return host.startsWith('127.')
   return isIPv6(host) && /^(0{1,4}:){7}0{0,3}1$|^::0{0,3}1$/.test(host)
+}
+
+/**
+ * Parse a descriptor option. parseInt would silently truncate a malformed
+ * value to a different descriptor than the one spelled: 3abc and 3.9 both
+ * become 3, and 0x3 becomes 0. A value that is not a plain non-negative
+ * integer is a usage error instead, reported before any descriptor is
+ * opened. The upper bound is the largest descriptor Node accepts.
+ */
+function parseFd(value: string): number {
+  if (!/^\d+$/.test(value) || Number(value) > 2147483647) {
+    throw new InvalidArgumentError(
+      'must be a non-negative integer file descriptor.',
+    )
+  }
+  return Number(value)
 }

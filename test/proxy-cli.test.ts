@@ -480,6 +480,35 @@ describe('srt-proxy --version', () => {
   })
 })
 
+describe('srt-proxy descriptor options', () => {
+  // parseInt used to truncate these to a descriptor the caller did not
+  // spell (3abc and 3.9 to 3, 0x3 to 0) or to NaN, which then failed
+  // later with a message that named no option. Every descriptor option
+  // now refuses a value that is not a plain non-negative integer, as a
+  // usage error (exit 2), before anything is opened.
+  const OPTIONS = [
+    '--listen-fd',
+    '--decider-fd',
+    '--decider-in',
+    '--decider-out',
+    '--lifeline-fd',
+    '--ca-fd',
+  ]
+  for (const option of OPTIONS)
+    test.each(['3abc', '3.9', '0x3', 'abc', '-1', '2147483648'])(
+      `${option} refuses %s (exit 2)`,
+      value => {
+        const r = runToExit([`${option}=${value}`])
+        expect(r.status).toBe(2)
+        expect(r.stdout).toBe('')
+        expect(r.stderr).toContain(option)
+        expect(r.stderr).toContain(
+          'must be a non-negative integer file descriptor',
+        )
+      },
+    )
+})
+
 /** Whether this host can bind the IPv6 loopback address. */
 const HAS_IPV6_LOOPBACK = await new Promise<boolean>(resolve => {
   const s = createServer()
