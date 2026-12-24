@@ -360,57 +360,55 @@ try {
   }
   Write-Host 'A29 ok: per-exec broker hard-killed → recover reaps + restores'
 
-  # ── A30: hardlink guard — refuse any multi-link Deny target ─────
-  # NTFS hardlinks share one security descriptor across distinct
-  # canonical paths, but `ace_holders` is PATH-keyed. A Deny on
-  # one alias is invisible to a holder of another — releasing it
-  # would write the SHARED DACL back without the deny while the
-  # other holder's child is still running. `ensure_ace` refuses
-  # `links > 1` for ALL Deny callers (per-exec and session-level
-  # `acl stamp` alike — no `refuse_escalation` distinction under
-  # the additive-ACE model).
+  # ── A30: hard-linked file — a deny counts for every name of it ───
+  # NTFS hard links share one security descriptor, but `ace_holders`
+  # is PATH-keyed. The denies recorded through every name are folded
+  # into each write, so releasing one name keeps what another
+  # holder has on another name.
   $d30  = Join-Path $Root 'a30'
   New-Item -ItemType Directory -Path $d30 | Out-Null
   $f30  = Join-Path $d30 'orig.txt'
   $f30L = Join-Path $d30 'alias.txt'
   'A30-DATA' | Set-Content -Encoding ASCII $f30
   New-Item -ItemType HardLink -Path $f30L -Target $f30 | Out-Null
-  # (a) per-exec --deny-read on a hardlinked file → refused.
-  $r = RExec @('--deny-read', $f30L, '--', $cmd, '/c', 'exit 0')
-  if ($r.exit -eq 0) {
-    throw ("A30(a): per-exec --deny-read on a hardlinked file " +
-           "SUCCEEDED — links>1 gate did not fire. raw: $($r.raw)")
+  # (a) per-exec --deny-read on one name closes the other too, and
+  #     nothing is left once the command ended.
+  $r = RExec @('--deny-read', $f30L, '--', $cmd, '/c', "echo A30-RAN& type `"$f30`"")
+  if ($r.out -notmatch 'A30-RAN') {
+    throw "A30(a): the command did not run. raw: $($r.raw)"
   }
-  if ($r.raw -notmatch '(?i)deny refused.*has 2 hardlink') {
-    throw "A30(a): expected hardlink refuse; got: $($r.raw)"
-  }
-  if (Has-SbAce $f30L) {
-    throw 'A30(a): hardlinked file was stamped despite refuse'
-  }
-  # (b) session-level `acl stamp` on the original → ALSO refused.
-  #     (Same chokepoint; under the additive-ACE model session
-  #     stamps go through ensure_ace too.)
-  $b30 = (ConvertTo-Json -Compress @{ denyWrite = @($f30) }) `
-         | & $Exe acl stamp --holder-pid $PID `
-                  --sandbox-user-sid $sbSid 2>&1 | Out-String
-  if ($LASTEXITCODE -eq 0) {
-    throw ("A30(b): session acl stamp on a hardlinked file " +
-           "SUCCEEDED — expected refuse. out: $b30")
-  }
-  if ($b30 -notmatch '(?i)deny refused.*has 2 hardlink') {
-    throw "A30(b): expected hardlink refuse; got: $b30"
+  if ($r.out -match 'A30-DATA') {
+    throw "A30(a): read through the other name. raw: $($r.raw)"
   }
   if (Has-SbAce $f30) {
-    throw 'A30(b): original was stamped despite refuse'
+    throw "A30(a): deny ACE left after the command. raw: $($r.raw)"
   }
-  # The grant on $Root inherits into $d30, so a child without a
-  # deny can still read — confirms neither alias was stamped.
-  $rR = RExec @('--', $cmd, '/c', "type `"$f30`"")
-  if ($rR.out -notmatch 'A30-DATA') {
-    throw "A30: child denied read — refuse leaked an ACE. raw: $($rR.raw)"
+  # (b) two holders, one name each: the first release keeps the deny
+  #     of the other holder, the last one takes it off.
+  $h30 = 1..2 | ForEach-Object {
+    Start-Process -FilePath $pwsh -PassThru -WindowStyle Hidden `
+      -ArgumentList @('-NoProfile','-Command','Start-Sleep 3600')
   }
-  Write-Host ('A30 ok: hardlink guard — per-exec AND session ' +
-              'acl stamp refuse multi-link Deny targets')
+  try {
+    Stamp @{ denyWrite = @($f30) }  $h30[0].Id
+    Stamp @{ denyRead  = @($f30L) } $h30[1].Id
+    Restore $h30[1].Id
+    $r = RExec @('--', $cmd, '/c', "type `"$f30L`"")
+    if ($r.out -notmatch 'A30-DATA') {
+      throw "A30(b): denyRead not taken off by its release. raw: $($r.raw)"
+    }
+    $r = RExec @('--', $cmd, '/c', "echo nope> `"$f30L`"")
+    if ($r.exit -eq 0 -or (Get-Content -Raw $f30) -notmatch 'A30-DATA') {
+      throw "A30(b): the other holder's denyWrite went too. raw: $($r.raw)"
+    }
+    Restore $h30[0].Id
+    if (Has-SbAce $f30) {
+      throw 'A30(b): deny ACE left after the last release'
+    }
+  } finally {
+    $h30 | Stop-Process -Force -ErrorAction SilentlyContinue
+  }
+  Write-Host 'A30 ok: a deny on a hard-linked file counts for every name'
 
   # ── A31: non-existent deny target → placeholder-create + stamp ──
   # `acl stamp` mkdirs each missing intermediate + creates an empty

@@ -956,8 +956,9 @@ pub enum GrantMask {
 }
 
 /// Per-deny mask. `ReadDeny` denies everything; `WriteDeny` leaves
-/// read+execute. The bits are the *denied* rights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// read+execute. The bits are the *denied* rights. Ordered by how
+/// much is denied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DenyMask {
     WriteDeny,
     ReadDeny,

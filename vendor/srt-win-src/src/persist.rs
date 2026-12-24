@@ -494,15 +494,18 @@ pub fn covering_root<'a>(roots: &'a [String], canon: &str) -> Option<&'a str> {
 
 /// The ACEs `canon` (now the object `cur`) is to carry, from the
 /// rows. A row recorded for a different object at this path is not
-/// applied to the one that is there now.
+/// applied to the one that is there now. A deny recorded through
+/// another name of the same file (a hard link) counts too: the names
+/// share one DACL.
 fn wanted(conn: &Connection, ids: &Ids, canon: &str, cur: FileId) -> Result<Vec<AceView>> {
     let cap = root_row(conn, canon)?
         .filter(|(id, _)| *id == cur)
         .map(|(_, sid)| sid);
     let mut s = conn.prepare_cached(
-        "SELECT kind, mask, file_id FROM persistent_denies WHERE canonical_path = ?1",
+        "SELECT kind, mask, file_id FROM persistent_denies \
+         WHERE canonical_path = ?1 OR (kind = 'deny' AND file_id = ?2)",
     )?;
-    let rows = s.query_map(params![canon], |r| {
+    let rows = s.query_map(params![canon, cur.as_bytes().as_slice()], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -516,7 +519,7 @@ fn wanted(conn: &Connection, ids: &Ids, canon: &str, cur: FileId) -> Result<Vec<
             continue;
         }
         match SbAce::parse(&kind, &mask)? {
-            SbAce::Deny(d) => deny = Some(d),
+            SbAce::Deny(d) => deny = deny.max(Some(d)),
             SbAce::DenyFdc => deny_fdc = true,
             SbAce::DenyDelete => deny_delete = true,
             SbAce::Grant(_) => bail!("persistent_denies holds a grant row for '{canon}'"),
@@ -612,10 +615,7 @@ pub(crate) fn converge_on(
 ) -> Result<bool> {
     let (cur, is_dir) = match on {
         Some(o) => (o.id, o.is_dir),
-        None => {
-            let (cur, _links, is_dir) = path_id::capture_id_and_links(canon)?;
-            (cur, is_dir)
-        }
+        None => path_id::capture_id_and_is_dir(canon)?,
     };
     let target = match on {
         Some(o) => DaclTarget::Handle(o.handle, canon),
@@ -899,21 +899,8 @@ fn record_root(conn: &Connection, ids: &Ids, canon: &str) -> Result<()> {
     marker_add(canon, cur).with_context(|| format!("list '{canon}' in the persistent-grant marker"))
 }
 
-/// A kept deny on a multi-link file is refused, as a per-session one
-/// is: the links share one DACL and the rows are keyed by path.
-fn refuse_hardlinked_deny(canon: &str, ace: SbAce, links: u32, is_dir: bool) -> Result<()> {
-    if matches!(ace, SbAce::Deny(_)) && !is_dir && links > 1 {
-        bail!(
-            "deny refused: '{canon}' has {links} hardlink(s); the deny \
-             would be kept or removed through one name only"
-        );
-    }
-    Ok(())
-}
-
 fn record_deny(conn: &Connection, canon: &str, ace: SbAce, root: &str) -> Result<()> {
-    let (id, links, is_dir) = path_id::capture_id_and_links(canon)?;
-    refuse_hardlinked_deny(canon, ace, links, is_dir)?;
+    let id = path_id::capture_file_id(canon)?;
     let prior: Option<(String, Vec<u8>)> = conn
         .query_row(
             "SELECT mask, file_id FROM persistent_denies \
@@ -1713,15 +1700,45 @@ mod tests {
         assert_eq!(Forgot::Dropped.as_str(), "dropped");
     }
 
+    /// The names of a hard-linked file share one DACL: each is
+    /// converged to the widest deny kept through any of them.
     #[test]
-    fn a_kept_deny_on_a_hardlinked_file_is_refused() {
-        let deny = SbAce::Deny(acl::DenyMask::WriteDeny);
-        let e = refuse_hardlinked_deny(r"\\?\C:\r\f", deny, 2, false).unwrap_err();
-        assert!(format!("{e:#}").contains("2 hardlink(s)"));
-        assert!(refuse_hardlinked_deny(r"\\?\C:\r\f", deny, 1, false).is_ok());
-        // A directory's link count is not a hard-link count.
-        assert!(refuse_hardlinked_deny(r"\\?\C:\r", deny, 3, true).is_ok());
-        assert!(refuse_hardlinked_deny(r"\\?\C:\r", SbAce::DenyFdc, 3, false).is_ok());
+    fn a_kept_deny_counts_for_every_name_of_the_file() {
+        let conn = crate::state_db::open_memory_db_for_tests();
+        let (name, alias) = (r"\\?\C:\w\f", r"\\?\C:\v\g");
+        let id = FileId::from_bytes(&[7u8; 24]).unwrap();
+        for (p, root, mask) in [
+            (name, r"\\?\C:\w", "denyWrite"),
+            (alias, r"\\?\C:\v", "denyRead"),
+        ] {
+            conn.execute(
+                "INSERT INTO persistent_denies (canonical_path, root, kind, mask, file_id) \
+                 VALUES (?1, ?2, 'deny', ?3, ?4)",
+                params![p, root, mask, id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        }
+        let ids = Ids {
+            group_sid: Some("S-1-5-21-1-2-3-1002".into()),
+            sandbox_user_sid: None,
+            real_user_sid: "S-1-5-21-1-2-3-1000".into(),
+            previous_group_sids: Vec::new(),
+        };
+        let spec = |p: &str, id: FileId| spec_of(&wanted(&conn, &ids, p, id).unwrap());
+        let widest = spec(alias, id);
+        assert_eq!(spec(name, id), widest);
+        // The other root is forgotten: what this one keeps stays, on both names.
+        conn.execute(
+            "DELETE FROM persistent_denies WHERE canonical_path = ?1",
+            [alias],
+        )
+        .unwrap();
+        let left = spec(name, id);
+        assert!(!left.is_empty() && left != widest);
+        assert_eq!(spec(alias, id), left);
+        // Another file at that path has none of it.
+        let another = FileId::from_bytes(&[8u8; 24]).unwrap();
+        assert!(spec(alias, another).is_empty());
     }
 
     #[test]
