@@ -99,6 +99,8 @@ function findGlobalJar(globalBases: string[]): string | null {
  * appended (e.g. macOS's -Djava.net.preferIPv4Stack=true). The parent's
  * own JAVA_TOOL_OPTIONS is preserved unless that var is on the
  * credential-deny list, in which case it is dropped so the deny holds.
+ * When it is a masked credential, `setEnvVars` holds the masked value and
+ * that is used instead, so the real one stays out of the sandbox.
  * Flags already present in the inherited value are not duplicated.
  * Returns undefined when there is nothing to set.
  */
@@ -106,10 +108,12 @@ export function buildJavaToolOptions(opts: {
   agentJarPath?: string
   flags?: string[]
   unsetEnvVars?: string[]
+  setEnvVars?: Record<string, string>
   inherited?: string
 }): string | undefined {
   const denied = (opts.unsetEnvVars ?? []).includes('JAVA_TOOL_OPTIONS')
-  const inherited = denied ? '' : (opts.inherited ?? '')
+  const masked = opts.setEnvVars?.JAVA_TOOL_OPTIONS
+  const inherited = denied ? '' : (masked ?? opts.inherited ?? '')
   const parts: string[] = []
   if (opts.agentJarPath) {
     parts.push(javaAgentFlag(opts.agentJarPath))
