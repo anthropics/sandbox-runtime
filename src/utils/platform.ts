@@ -24,6 +24,11 @@ export function getWslVersion(): string | undefined {
       return wslVersionMatch[1]
     }
 
+    // Early WSL2 kernels used this suffix without the explicit WSL2 marker.
+    if (/^Linux version \S+-microsoft-standard(?:\s|$)/i.test(procVersion)) {
+      return '2'
+    }
+
     // If no explicit WSL version but contains Microsoft, assume WSL1
     // This handles the original WSL1 format: "4.4.0-19041-Microsoft"
     if (procVersion.toLowerCase().includes('microsoft')) {
