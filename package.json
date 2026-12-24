@@ -30,7 +30,7 @@
   "dependencies": {
     "@pondwader/socks5-server": "^1.0.10",
     "commander": "^12.1.0",
-    "node-forge": "^1.4.0",
+    "node-forge": "^1.4.4",
     "zod": "^3.25.0"
   },
   "peerDependencies": {
