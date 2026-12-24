@@ -308,6 +308,38 @@ describe('CLI', () => {
     })
   })
 
+  describe.if(isLinux)('dependency warnings', () => {
+    test('reach stderr without --debug, and the command still runs', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'srt-cli-warn-'))
+      try {
+        // Reports an old version, and is the real bubblewrap otherwise.
+        const bwrap = join(dir, 'bwrap')
+        writeFileSync(
+          bwrap,
+          '#!/bin/sh\n[ "$1" = --version ] && { echo "bubblewrap 0.4.0"; exit 0; }\nexec bwrap "$@"\n',
+          { mode: 0o755 },
+        )
+        const settings = join(dir, 'settings.json')
+        writeFileSync(
+          settings,
+          JSON.stringify({
+            network: { allowedDomains: [], deniedDomains: [] },
+            filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+            bwrapPath: bwrap,
+          }),
+        )
+        const result = runCli(['--settings', settings, '-c', 'echo ran'])
+        expect(result.stderr).toContain(
+          `Warning: bubblewrap 0.4.0 at ${bwrap} is older than`,
+        )
+        expect(result.stdout).toContain('ran')
+        expect(result.status).toBe(0)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  })
+
   describe.if(isLinux)('an interrupt before the command has started', () => {
     for (const [when, lastLine] of [
       // The library's handlers are in place, and there is more to wait for.
