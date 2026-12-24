@@ -50,6 +50,11 @@ export function loadConfig(filePath: string): LoadConfigResult {
     // would call a file that is there but unsearchable, or a $HOME that is
     // a file, "missing" — the one answer that falls back to the defaults.
     content = fs.readFileSync(filePath, 'utf-8')
+    // Some editors write a UTF-8 byte order mark at the start of a file.
+    // Accept that encoding marker without relaxing JSON or schema validation.
+    if (content.startsWith('\uFEFF')) {
+      content = content.slice(1)
+    }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'ENOENT') {

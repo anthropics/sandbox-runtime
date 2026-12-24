@@ -65,6 +65,52 @@ describe('loadConfig', () => {
     )
   })
 
+  it('should load UTF-8 settings with a leading byte order mark', () => {
+    const validConfig = {
+      network: {
+        allowedDomains: ['example.com'],
+        deniedDomains: ['blocked.example.com'],
+      },
+      filesystem: {
+        denyRead: ['/private/café'],
+        allowWrite: ['/tmp/output'],
+        denyWrite: ['/tmp/output/private'],
+      },
+    }
+    fs.writeFileSync(configPath, '\uFEFF' + JSON.stringify(validConfig))
+
+    const result = loadConfig(configPath)
+
+    expect(result.kind).toBe('ok')
+    if (result.kind === 'ok') {
+      expect(result.config.network).toMatchObject(validConfig.network)
+      expect(result.config.filesystem).toMatchObject(validConfig.filesystem)
+    }
+  })
+
+  it('should still reject malformed JSON after a byte order mark', () => {
+    fs.writeFileSync(configPath, '\uFEFF{ invalid json }')
+    const result = loadConfig(configPath)
+    expect(result.kind).toBe('invalid')
+    expect(result.kind === 'invalid' && result.reason).toContain(
+      'is not valid JSON',
+    )
+  })
+
+  it('should still report schema errors after a byte order mark', () => {
+    fs.writeFileSync(configPath, '\uFEFF' + JSON.stringify({ network: {} }))
+    const result = loadConfig(configPath)
+    expect(result.kind).toBe('invalid')
+    expect(result.kind === 'invalid' && result.reason).toContain(
+      'network.allowedDomains',
+    )
+  })
+
+  it('should report a byte order mark without JSON as empty', () => {
+    fs.writeFileSync(configPath, '\uFEFF  \n')
+    expect(loadConfig(configPath)).toEqual({ kind: 'empty' })
+  })
+
   it('should return valid config for valid file', () => {
     const validConfig = {
       network: { allowedDomains: ['example.com'], deniedDomains: [] },
