@@ -355,6 +355,69 @@ describe.if(isLinux)('structured env masking on Linux (bwrap)', () => {
 })
 
 /**
+ * JAVA_TOOL_OPTIONS is written twice: once as a masked credential, then again
+ * with the JVM proxy agent added. The second write must build on the first.
+ */
+describe.if(isLinux)('masked JAVA_TOOL_OPTIONS on Linux (bwrap)', () => {
+  const VAR = 'JAVA_TOOL_OPTIONS'
+  const REAL = `-Xmx256m -Dpw=${DB_PASSWORD}`
+  // Nothing here starts a JVM, so any existing file can stand in for the jar.
+  const jar = import.meta.path
+  const saved = process.env[VAR]
+
+  afterAll(async () => {
+    await SandboxManager.reset()
+    if (saved === undefined) delete process.env[VAR]
+    else process.env[VAR] = saved
+  })
+
+  async function seenInSandbox(extract?: string): Promise<string> {
+    process.env[VAR] = REAL
+    await SandboxManager.reset()
+    await SandboxManager.initialize({
+      network: { allowedDomains: ['localhost'], deniedDomains: [] },
+      filesystem: { denyRead: [], allowWrite: ['/tmp'], denyWrite: [] },
+      javaAgentJarPath: jar,
+      credentials: {
+        envVars: [{ name: VAR, mode: 'mask', ...(extract && { extract }) }],
+        allowPlaintextInject: true,
+      },
+    })
+    const wrapped = await SandboxManager.wrapWithSandbox(`printenv ${VAR}`)
+    expect(wrapped).not.toContain(DB_PASSWORD)
+    const result = spawnSync(wrapped, {
+      shell: true,
+      encoding: 'utf8',
+      timeout: 10000,
+    })
+    expect(result.status).toBe(0)
+    return result.stdout.trim()
+  }
+
+  test('extract: the agent is added and only the secret is replaced', async () => {
+    const seen = await seenInSandbox('-Dpw=(\\S+)')
+    const prefix = `-javaagent:${jar} -Xmx256m -Dpw=`
+    expect(seen.startsWith(prefix + SENTINEL_PREFIX)).toBe(true)
+    expect(
+      SandboxManager.getSentinelRegistry().lookupReal(
+        seen.slice(prefix.length),
+      ),
+    ).toBe(DB_PASSWORD)
+  })
+
+  test('whole value: the agent is added to the bare sentinel', async () => {
+    const seen = await seenInSandbox()
+    const prefix = `-javaagent:${jar} `
+    expect(seen.startsWith(prefix + SENTINEL_PREFIX)).toBe(true)
+    expect(
+      SandboxManager.getSentinelRegistry().lookupReal(
+        seen.slice(prefix.length),
+      ),
+    ).toBe(REAL)
+  })
+})
+
+/**
  * Linux integration: an env `extract` pattern that matches nothing follows
  * the entry's `onExtractNoMatch` — default `"warn"` passes the variable
  * through unmasked with a stderr warning; `"deny"` unsets it; `"error"`

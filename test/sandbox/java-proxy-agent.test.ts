@@ -58,6 +58,38 @@ describe('buildJavaToolOptions', () => {
     ).toBe('-javaagent:/j.jar')
   })
 
+  it('composes over the masked value, not the inherited one', () => {
+    expect(
+      buildJavaToolOptions({
+        agentJarPath: '/j.jar',
+        flags: ['-Dfoo=1'],
+        inherited: '-Xmx1g -Dpw=real',
+        setEnvVars: { JAVA_TOOL_OPTIONS: '-Xmx1g -Dpw=fake' },
+      }),
+    ).toBe('-javaagent:/j.jar -Xmx1g -Dpw=fake -Dfoo=1')
+  })
+
+  it('drops the masked value too when JAVA_TOOL_OPTIONS is denied', () => {
+    expect(
+      buildJavaToolOptions({
+        agentJarPath: '/j.jar',
+        inherited: '-Dpw=real',
+        unsetEnvVars: ['JAVA_TOOL_OPTIONS'],
+        setEnvVars: { JAVA_TOOL_OPTIONS: '-Dpw=fake' },
+      }),
+    ).toBe('-javaagent:/j.jar')
+  })
+
+  it('ignores masked values of other variables', () => {
+    expect(
+      buildJavaToolOptions({
+        agentJarPath: '/j.jar',
+        inherited: '-Xmx1g',
+        setEnvVars: { GH_TOKEN: 'fake' },
+      }),
+    ).toBe('-javaagent:/j.jar -Xmx1g')
+  })
+
   it('still emits flags alone (no agent) for the macOS IPv4 case', () => {
     expect(
       buildJavaToolOptions({ flags: ['-Djava.net.preferIPv4Stack=true'] }),
@@ -103,6 +135,33 @@ describe('getJavaProxyAgentJarPathAsync', () => {
       ),
     ).toBe(true)
     expect(existsSync(jarPath!)).toBe(true)
+  })
+})
+
+// Not gated on macOS: the wrapper only builds a command string here.
+describe('macOS wrapper with a masked JAVA_TOOL_OPTIONS', () => {
+  const saved = process.env.JAVA_TOOL_OPTIONS
+
+  afterAll(() => {
+    if (saved === undefined) delete process.env.JAVA_TOOL_OPTIONS
+    else process.env.JAVA_TOOL_OPTIONS = saved
+  })
+
+  it('keeps the real value out of the command', () => {
+    process.env.JAVA_TOOL_OPTIONS = '-Xmx256m -Dpw=real-secret'
+    const wrapped = wrapCommandWithSandboxMacOS({
+      command: 'true',
+      needsNetworkRestriction: true,
+      httpProxyPort: 3128,
+      javaAgentJarPath: '/j.jar',
+      readConfig: undefined,
+      writeConfig: undefined,
+      setEnvVars: { JAVA_TOOL_OPTIONS: '-Xmx256m -Dpw=fake' },
+    })
+    expect(wrapped).not.toContain('real-secret')
+    expect(wrapped).toContain(
+      'JAVA_TOOL_OPTIONS=-javaagent:/j.jar -Xmx256m -Dpw=fake -Djava.net.preferIPv4Stack=true',
+    )
   })
 })
 
