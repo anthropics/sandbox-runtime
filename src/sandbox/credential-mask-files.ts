@@ -113,6 +113,19 @@ export class MaskedFileStore {
   get dirPath(): string | undefined {
     return this.dir
   }
+
+  /**
+   * Create the backing temp dir if it has not been materialised yet.
+   * Returns the dir path. Callers that need the store on disk but have
+   * nothing credential-shaped to write (account-mask, for example) use
+   * this to keep the store's lifecycle unchanged.
+   */
+  ensureDir(): string {
+    if (this.dir === undefined) {
+      this.dir = fs.mkdtempSync(join(tmpdir(), 'srt-credmask-'))
+    }
+    return this.dir
+  }
 }
 
 /** Result of {@link buildMaskedFileBinds}. */

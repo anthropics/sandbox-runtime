@@ -87,6 +87,14 @@ export interface LinuxSandboxParams {
   /** Allow writes to .git/config files (default: false) */
   allowGitConfig?: boolean
   /**
+   * When true, replace /etc/passwd, /etc/group and the relevant lines of
+   * /etc/nsswitch.conf with synthetic content so the sandbox cannot
+   * enumerate host accounts (issue #742). Opt-in; requires
+   * `maskedFileStoreDir` (already set by the manager whenever credential
+   * masking is on, which is the common case).
+   */
+  maskHostAccounts?: boolean
+  /**
    * Directories to emit as `safe.directory` via `GIT_CONFIG_*` env
    * vars (see {@link buildPosixGitSafeDirEnv}). Under `--unshare-user`
    * the repo owner's uid is unmapped inside the sandbox, so git
@@ -3556,6 +3564,7 @@ export async function wrapCommandWithSandboxLinux(
     ripgrepConfig = { command: 'rg' },
     mandatoryDenySearchDepth = DEFAULT_MANDATORY_DENY_SEARCH_DEPTH,
     allowGitConfig = false,
+    maskHostAccounts = false,
     gitSafeDirectories,
     seccompConfig,
     bwrapPath,
@@ -3793,6 +3802,27 @@ export async function wrapCommandWithSandboxLinux(
     )
     const mountsStart = bwrapArgs.length
     bwrapArgs.push(...fsArgs)
+
+    // Account masking (#742): opt-in. Append AFTER the filesystem args so
+    // the three ro-binds override whatever /etc/passwd, /etc/group and
+    // /etc/nsswitch.conf the host ro-bind-over-'/' exposed. Needs a
+    // maskedFileStoreDir to host the synthetic files; the manager
+    // materialises it unconditionally whenever maskHostAccounts is on, so
+    // seeing it undefined here means the manager and this builder went
+    // out of sync — fail loudly rather than turn the opt-in into a silent
+    // no-op that hides the leak the user is asking us to close.
+    if (maskHostAccounts) {
+      if (maskedFileStoreDir === undefined) {
+        throw new Error(
+          '[Sandbox Linux] maskHostAccounts requested but maskedFileStoreDir is unset — the manager must ensure the mask-file store exists when this flag is on.',
+        )
+      }
+      const { buildAccountMaskArtifacts } = await import('./account-mask.js')
+      const { bwrapArgs: accountMaskArgs } = buildAccountMaskArtifacts({
+        storeDir: maskedFileStoreDir,
+      })
+      bwrapArgs.push(...accountMaskArgs)
+    }
     const mounts = {
       start: mountsStart,
       end: bwrapArgs.length,
