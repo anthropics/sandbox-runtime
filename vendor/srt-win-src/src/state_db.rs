@@ -1228,7 +1228,7 @@ impl Locked {
             };
             for (canon, ace) in targets {
                 // Skip the parent-FDC ACE when the file's own
-                // Deny failed (e.g. hardlink refuse) — the batch
+                // Deny failed (e.g. access denied) — the batch
                 // is going to roll back anyway (`failed > 0`),
                 // and stamping the parent first just to release
                 // it in the same pass wastes a SetSecurityInfo
@@ -1268,24 +1268,8 @@ impl Locked {
     /// crash between leaves a row whose ACE hasn't been written —
     /// the next call re-derives and reapplies.
     fn ensure_ace(&self, canon: &str, want: SbAce, sandbox_sid: &str) -> Result<AceWitness> {
-        let (cur_id, links, is_dir) = path_id::capture_id_and_links(canon)
-            .with_context(|| format!("capture file_id+links '{canon}'"))?;
-        // Hardlink guard: NTFS hardlinks share one SD across
-        // distinct canonical paths, but `ace_holders` is
-        // PATH-keyed. A Deny on one alias is invisible to a holder
-        // of another — `release_one_ace` on the alias sees
-        // remaining=0 and recomposes the SHARED DACL without the
-        // deny while the other holder's child is still running.
-        // Refuse Deny on multi-link files; Grant is fail-open so
-        // an early release is safe, and `DenyFdc` only targets
-        // directories.
-        if matches!(want, SbAce::Deny(_)) && !is_dir && links > 1 {
-            bail!(
-                "deny refused: '{canon}' has {links} hardlink(s); \
-                 ace_holders rows are path-keyed, so releasing an \
-                 alias would prematurely strip the shared deny ACE"
-            );
-        }
+        let cur_id = path_id::capture_file_id(canon)
+            .with_context(|| format!("capture file_id '{canon}'"))?;
         let prior: Option<Vec<u8>> = self
             .conn
             .prepare_cached(
@@ -1492,19 +1476,25 @@ impl Locked {
 /// for sandbox-user ACE state — every add/drop/crash-recover routes
 /// here so a path with both a grant AND a deny (or a parent that is
 /// both granted and `deny_fdc`'d) is handled consistently.
+///
+/// The rows are keyed by path, but the names of a hard-linked file
+/// share one DACL. So the denies recorded through every name of the
+/// object count, and the widest is written: a deny one holder has on
+/// one name outlives the release of another name by another holder.
 fn recompose_at(conn: &Connection, canon: &str, sandbox_sid: &str) -> Result<()> {
+    let id = path_id::capture_file_id(canon)?;
     let rows: Vec<(String, String)> = query_vec(
         conn,
         "SELECT kind, mask FROM working_aces \
-         WHERE canonical_path = ?1",
-        params![canon],
+         WHERE canonical_path = ?1 OR (kind = 'deny' AND file_id = ?2)",
+        params![canon, id.as_bytes().as_slice()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut set = acl::SbAceSet::default();
     for (k, m) in &rows {
         match SbAce::parse(k, m)? {
             SbAce::Grant(g) => set.grant = Some(g),
-            SbAce::Deny(d) => set.deny = Some(d),
+            SbAce::Deny(d) => set.deny = set.deny.max(Some(d)),
             SbAce::DenyFdc => set.deny_fdc = true,
             SbAce::DenyDelete => set.deny_delete = true,
         }
@@ -1547,8 +1537,8 @@ pub struct AceWitness {
 pub enum AceRelease {
     /// ACE removed (last holder); row deleted.
     Revoked,
-    /// Other holders remain at the SAME effective mask; ACE
-    /// untouched.
+    /// Other holders remain at the SAME effective mask, through this
+    /// name or another one of the file; ACE untouched.
     StillHeld,
     /// Other holders remain at a NARROWER mask; ACE re-applied at
     /// the new MAX(want_mask).
@@ -1634,6 +1624,22 @@ fn effective_ace(conn: &Connection, canon: &str, kind: &str) -> Result<Option<Sb
     masks
         .iter()
         .map(|m| SbAce::parse(kind, m))
+        .reduce(|a, b| Ok(a?.max(b?)))
+        .transpose()
+}
+
+/// The widest deny still recorded for the object `file_id`, through
+/// any of its names.
+fn deny_on_object(conn: &Connection, file_id: &[u8]) -> Result<Option<SbAce>> {
+    let masks: Vec<String> = query_vec(
+        conn,
+        "SELECT mask FROM working_aces WHERE kind = 'deny' AND file_id = ?1",
+        params![file_id],
+        |r| r.get(0),
+    )?;
+    masks
+        .iter()
+        .map(|m| SbAce::parse("deny", m))
         .reduce(|a, b| Ok(a?.max(b?)))
         .transpose()
 }
@@ -1733,8 +1739,13 @@ fn release_hold(
     let out = match site {
         Site::Here => {
             (disk.converge)(&tx, canon, sandbox_sid)?;
-            match new_eff {
-                Some(e) if e.as_str() == stored => AceRelease::StillHeld,
+            let stored = SbAce::parse(kind, &stored)?;
+            let left = match kind {
+                "deny" => deny_on_object(&tx, &fid)?,
+                _ => new_eff,
+            };
+            match left {
+                Some(e) if e.max(stored) == e => AceRelease::StillHeld,
                 Some(_) => AceRelease::Downgraded,
                 None => AceRelease::Revoked,
             }
@@ -2285,6 +2296,15 @@ mod tests {
         alive: |_, _| false,
     };
 
+    /// A file id of its own for each path.
+    fn id_of(canon: &str) -> [u8; 24] {
+        let mut id = [0u8; 24];
+        for (i, b) in canon.bytes().enumerate() {
+            id[i % 24] = id[i % 24].wrapping_mul(31).wrapping_add(b);
+        }
+        id
+    }
+
     /// One hold of `pid` on `(canon, kind)`, with its broker and working row.
     fn seed(conn: &Connection, pid: i64, canon: &str, kind: &str, mask: &str) {
         conn.execute(
@@ -2302,7 +2322,7 @@ mod tests {
         conn.execute(
             "INSERT OR REPLACE INTO working_aces (canonical_path, kind, file_id, mask) \
              VALUES (?1, ?2, ?3, ?4)",
-            params![canon, kind, [0u8; 24].as_slice(), mask],
+            params![canon, kind, id_of(canon).as_slice(), mask],
         )
         .unwrap();
     }
@@ -2562,6 +2582,36 @@ mod tests {
             let r = release_hold(&db.conn, Some(me), TREE, "grant", SID, &OK_DISK, false).unwrap();
             assert_eq!(r, AceRelease::Revoked);
             assert_eq!(counts(&db.conn), (1, 0, 0));
+        });
+    }
+
+    /// The names of a hard-linked file share one DACL: the deny held
+    /// through one name stays when another name is released.
+    #[test]
+    fn a_deny_held_through_another_name_outlives_a_release() {
+        with_mem_db(|db| {
+            let (name, alias) = (r"\\?\C:\t\f", r"\\?\C:\t\g");
+            let (me, other) = (db.holder_pid.0 as i64, 1);
+            let hold_both = || {
+                seed(&db.conn, me, name, "deny", "denyWrite");
+                seed(&db.conn, other, alias, "deny", "denyRead");
+                db.conn
+                    .execute(
+                        "UPDATE working_aces SET file_id = ?1",
+                        params![id_of(name).as_slice()],
+                    )
+                    .unwrap();
+            };
+            let release = |pid, canon| {
+                release_hold(&db.conn, Some(pid), canon, "deny", SID, &OK_DISK, false).unwrap()
+            };
+            hold_both();
+            assert_eq!(release(me, name), AceRelease::StillHeld);
+            assert_eq!(release(other, alias), AceRelease::Revoked);
+
+            hold_both();
+            assert_eq!(release(other, alias), AceRelease::Downgraded);
+            assert_eq!(release(me, name), AceRelease::Revoked);
         });
     }
 
