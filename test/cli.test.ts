@@ -306,6 +306,22 @@ describe('CLI', () => {
       expect(result.stderr).toContain('[SandboxDebug]')
       expect(result.status).toBe(0)
     })
+
+    test('srt proxy --debug enables proxy logging', () => {
+      // EOF on the decider input triggers a logged shutdown before binding.
+      const args = [
+        '--listen',
+        '127.0.0.1:0',
+        '--decider-in',
+        '0',
+        '--decider-out',
+        '1',
+      ]
+      const quiet = runCli(['proxy', ...args], { input: '' })
+      const debug = runCli(['proxy', '--debug', ...args], { input: '' })
+      expect(quiet.stderr).not.toContain('[SandboxDebug]')
+      expect(debug.stderr).toContain('[SandboxDebug] [proxy-only]')
+    })
   })
 
   describe.if(isLinux)('an interrupt before the command has started', () => {
