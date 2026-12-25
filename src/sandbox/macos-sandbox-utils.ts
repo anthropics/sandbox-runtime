@@ -1624,8 +1624,7 @@ export function wrapCommandWithSandboxMacOS(
       `TMPDIR=${tempFolder}`,
       'TMUX=',
       `TMUX_TMPDIR=${tempFolder}`,
-      // Node's fetch reads the proxy variables only with this set.
-      'NODE_USE_ENV_PROXY=1',
+      // NODE_USE_ENV_PROXY comes from generateProxyEnvVars.
     )
   }
 

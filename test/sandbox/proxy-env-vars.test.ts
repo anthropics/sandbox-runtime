@@ -25,6 +25,54 @@ describe('generateProxyEnvVars', () => {
     expect(env).not.toContain('CLOUDSDK_PROXY_TYPE=https')
   })
 
+  describe('NODE_USE_ENV_PROXY', () => {
+    // Node's fetch/http/https ignore HTTP(S)_PROXY unless this is set.
+    it('is set alongside an HTTP proxy', () => {
+      const saved = process.env.NODE_USE_ENV_PROXY
+      delete process.env.NODE_USE_ENV_PROXY
+      try {
+        expect(generateProxyEnvVars(3128, 1080)).toContain(
+          'NODE_USE_ENV_PROXY=1',
+        )
+        expect(generateProxyEnvVars(3128, undefined)).toContain(
+          'NODE_USE_ENV_PROXY=1',
+        )
+      } finally {
+        if (saved !== undefined) process.env.NODE_USE_ENV_PROXY = saved
+      }
+    })
+
+    it('is omitted without an HTTP proxy', () => {
+      const saved = process.env.NODE_USE_ENV_PROXY
+      delete process.env.NODE_USE_ENV_PROXY
+      try {
+        for (const env of [
+          generateProxyEnvVars(undefined, 1080),
+          generateProxyEnvVars(undefined, undefined),
+        ]) {
+          expect(env.some(v => v.startsWith('NODE_USE_ENV_PROXY='))).toBe(false)
+        }
+      } finally {
+        if (saved !== undefined) process.env.NODE_USE_ENV_PROXY = saved
+      }
+    })
+
+    it("keeps a caller's own value from the inherited environment", () => {
+      const saved = process.env.NODE_USE_ENV_PROXY
+      process.env.NODE_USE_ENV_PROXY = '0'
+      try {
+        expect(
+          generateProxyEnvVars(3128, 1080).some(v =>
+            v.startsWith('NODE_USE_ENV_PROXY='),
+          ),
+        ).toBe(false)
+      } finally {
+        if (saved === undefined) delete process.env.NODE_USE_ENV_PROXY
+        else process.env.NODE_USE_ENV_PROXY = saved
+      }
+    })
+  })
+
   it('omits CLOUDSDK_PROXY_* when no HTTP proxy port is configured', () => {
     const env = generateProxyEnvVars(undefined, 1080)
 

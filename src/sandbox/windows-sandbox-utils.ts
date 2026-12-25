@@ -4397,6 +4397,10 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
   // TMPDIR is a POSIX path meant for the macOS/Linux FS sandbox — it
   // serves no purpose on Windows and breaks msys2 tools (mktemp etc.).
   delete generated.TMPDIR
+  // generateProxyEnvVars sets NODE_USE_ENV_PROXY for macOS/Linux;
+  // here it is layered below (first, so a caller's value wins), and
+  // the generated copy would override that caller value.
+  delete generated.NODE_USE_ENV_PROXY
   // NO_PROXY=localhost,127.0.0.1,… is correct on POSIX where seatbelt/
   // bwrap allow direct loopback: a NO_PROXY match makes the client
   // connect directly and it works. On Windows the WFP fence blocks
