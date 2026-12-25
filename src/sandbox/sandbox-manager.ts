@@ -2648,6 +2648,10 @@ function getAllowGitConfig(): boolean {
   return config?.filesystem?.allowGitConfig ?? false
 }
 
+function getMaskHostAccounts(): boolean {
+  return config?.filesystem?.maskHostAccounts ?? false
+}
+
 /**
  * Union of session-level and per-call `git.safeDirectories`. Marks
  * paths as `safe.directory` (dubious-ownership bypass) WITHOUT
@@ -3135,7 +3139,12 @@ async function wrapWithSandboxOnce(
         unsetEnvVars: credentialRestrictions.unsetEnvVars,
         setEnvVars: credentialRestrictions.setEnvVars,
         maskedFileBinds: credentialRestrictions.maskedFileBinds,
-        maskedFileStoreDir: credentialRestrictions.maskedFileStoreDir,
+        // When maskHostAccounts is on, materialise the credential-mask
+        // store dir up front: the account-mask artifacts need it, and
+        // leaving it undefined would turn the opt-in into a silent no-op.
+        maskedFileStoreDir:
+          credentialRestrictions.maskedFileStoreDir ??
+          (getMaskHostAccounts() ? maskedFileStore.ensureDir() : undefined),
         enableWeakerNestedSandbox: getEnableWeakerNestedSandbox(),
         allowNestedUserNamespaces,
         allowAllUnixSockets: getAllowAllUnixSockets(),
@@ -3143,6 +3152,7 @@ async function wrapWithSandboxOnce(
         ripgrepConfig: getRipgrepConfig(),
         mandatoryDenySearchDepth: getMandatoryDenySearchDepth(),
         allowGitConfig: getAllowGitConfig(),
+        maskHostAccounts: getMaskHostAccounts(),
         gitSafeDirectories,
         seccompConfig: getSeccompConfig(),
         bwrapPath: config?.bwrapPath,

@@ -1101,6 +1101,20 @@ export const FilesystemConfigSchema = z.object({
     .describe(
       'Allow writes to .git/config files (default: false). Enables git remote URL updates while keeping .git/hooks protected.',
     ),
+  maskHostAccounts: z
+    .boolean()
+    .optional()
+    .describe(
+      'Linux only: when true, replace /etc/passwd and /etc/group inside ' +
+        'the sandbox with a synthetic file containing the sandbox user, ' +
+        'root, and nobody. Also rewrites /etc/nsswitch.conf so passwd, ' +
+        'group and initgroups resolve via `files` only, and masks ' +
+        '/run/systemd/userdb, /run/nscd and /var/lib/sss so NSS backends ' +
+        'cannot bypass the restriction when the seccomp filter is off ' +
+        '(allowAllUnixSockets: true, or no seccomp helper). Keeps ' +
+        '`whoami`, `pwd.getpwuid` and `ssh` working while hiding other ' +
+        'host accounts. Default: false (opt-in). Ignored on macOS and Windows.',
+    ),
 })
 
 /**
