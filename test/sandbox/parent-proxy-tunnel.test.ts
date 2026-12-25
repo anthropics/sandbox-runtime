@@ -1,8 +1,15 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
+import { describeWithTls } from '../helpers/emitted-connections.js'
+import { spawn } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { createServer as createHttpServer, type Server } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import { connect, type Socket } from 'node:net'
 import { type AddressInfo } from 'node:net'
+import { join } from 'node:path'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
+import { createMitmCA } from '../../src/sandbox/mitm-ca.js'
+import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
 import { resolveParentProxy } from '../../src/sandbox/parent-proxy.js'
 
 /**
@@ -119,6 +126,95 @@ describe('parent-proxy: HTTP CONNECT tunnelling', () => {
     } finally {
       await new Promise<void>(r => srt2.close(() => r()))
       await new Promise<void>(r => rewritingParent.close(() => r()))
+    }
+  })
+})
+
+// Issue #868: TLS termination must not bypass parentProxy. The parent
+// rewrites the CONNECT target to a local HTTPS origin, so success proves
+// the terminated upstream leg chained through it instead of resolving and
+// dialing upstream.example directly.
+describeWithTls('parent-proxy: TLS-terminated upstream leg', () => {
+  test('terminated HTTPS CONNECTs through parentProxy with its credentials', async () => {
+    const fixtureDir = join(import.meta.dir, '..', 'fixtures', 'tls-terminate')
+    const caCert = join(fixtureDir, 'ca.crt')
+    const caPem = readFileSync(caCert, 'utf8')
+    const ca = createMitmCA({
+      caCertPath: caCert,
+      caKeyPath: join(fixtureDir, 'ca.key'),
+    })
+    const leaf = mintLeafCert(ca, 'upstream.example')
+    const leafOnly = leaf.certPem.match(
+      /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----\r?\n?/,
+    )![0]
+    const upstream = createHttpsServer(
+      { cert: leafOnly, key: leaf.keyPem },
+      (_req, res) => res.end('hello-through-parent'),
+    )
+    await new Promise<void>(r => upstream.listen(0, '127.0.0.1', r))
+    const upstreamPort = (upstream.address() as AddressInfo).port
+
+    const connects: string[] = []
+    const authHeaders: Array<string | undefined> = []
+    const parent = createHttpServer()
+    parent.on('connect', (req, clientSock) => {
+      connects.push(req.url!)
+      authHeaders.push(req.headers['proxy-authorization'])
+      const up = connect(upstreamPort, '127.0.0.1', () => {
+        clientSock.write('HTTP/1.1 200 OK\r\n\r\n')
+        up.pipe(clientSock)
+        clientSock.pipe(up)
+      })
+      up.on('error', () => clientSock.destroy())
+    })
+    await new Promise<void>(r => parent.listen(0, '127.0.0.1', r))
+    const parentPort = (parent.address() as AddressInfo).port
+
+    const srt = createHttpProxyServer({
+      filter: () => true,
+      mitmCA: ca,
+      tlsTerminateUpstreamCA: caPem,
+      parentProxy: resolveParentProxy({
+        https: `http://proxy-user:proxy-pass@127.0.0.1:${parentPort}`,
+        noProxy: '',
+      }),
+    })
+    await new Promise<void>(r => srt.listen(0, '127.0.0.1', () => r()))
+    const srtPort = (srt.address() as AddressInfo).port
+
+    try {
+      const child = spawn('curl', [
+        '-sS',
+        '--proxy',
+        `http://127.0.0.1:${srtPort}`,
+        '--noproxy',
+        '',
+        '--cacert',
+        caCert,
+        '--max-time',
+        '10',
+        `https://upstream.example:${upstreamPort}/hello`,
+      ])
+      let out = ''
+      let err = ''
+      child.stdout.setEncoding('utf8').on('data', c => (out += c))
+      child.stderr.setEncoding('utf8').on('data', c => (err += c))
+      const exit = await new Promise<number>(resolve =>
+        child.on('close', code => resolve(code ?? 1)),
+      )
+      expect({ exit, out, err }).toEqual({
+        exit: 0,
+        out: 'hello-through-parent',
+        err: '',
+      })
+      expect(connects).toEqual([`upstream.example:${upstreamPort}`])
+      expect(authHeaders).toEqual([
+        `Basic ${Buffer.from('proxy-user:proxy-pass').toString('base64')}`,
+      ])
+    } finally {
+      await new Promise<void>(r => srt.close(() => r()))
+      await new Promise<void>(r => parent.close(() => r()))
+      await new Promise<void>(r => upstream.close(() => r()))
     }
   })
 })
