@@ -556,7 +556,12 @@ async function linuxGetMandatoryDenyPaths(
   // Build iglob args for all patterns in one ripgrep call
   const iglobArgs: string[] = []
   for (const fileName of DANGEROUS_FILES) {
-    iglobArgs.push('--iglob', fileName)
+    // A bare name matches at any depth; a name with a slash
+    // (`.claude/settings.json`) is anchored unless prefixed.
+    iglobArgs.push(
+      '--iglob',
+      fileName.includes('/') ? `**/${fileName}` : fileName,
+    )
   }
   for (const dirName of dangerousDirectories) {
     iglobArgs.push('--iglob', `**/${dirName}/**`)
