@@ -843,6 +843,15 @@ export function generateProxyEnvVars(
     // Lowercase versions for compatibility with some tools
     envVars.push(`http_proxy=http://${auth}localhost:${httpProxyPort}`)
     envVars.push(`https_proxy=http://${auth}localhost:${httpProxyPort}`)
+    // Node's built-in fetch/http/https read the proxy variables only
+    // with NODE_USE_ENV_PROXY set (Node 22.21+ / 24.5+); without it
+    // they dial directly and fail inside the sandbox. A caller's own
+    // value in the inherited environment wins. Windows/MXC delete
+    // this entry and layer their own default under the caller's
+    // setEnvVars instead.
+    if (process.env.NODE_USE_ENV_PROXY === undefined) {
+      envVars.push('NODE_USE_ENV_PROXY=1')
+    }
     if (proxyAuthToken) {
       // Pre-send Basic so git never gets a 407 and never invokes a
       // credential helper for the proxy URL (Windows GCM intercepts the

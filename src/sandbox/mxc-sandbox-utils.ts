@@ -582,14 +582,16 @@ function buildChildEnv(
   p: MxcSandboxParams,
   proxyEnv: readonly string[],
 ): Record<string, string> {
-  // Same two deletions as srt-win, same reasons: TMPDIR is POSIX-only
+  // Same deletions as srt-win, same reasons: TMPDIR is POSIX-only
   // and breaks msys2 tools; NO_PROXY would send localhost DIRECT into
-  // the container's egress block (only the proxy port is reachable).
+  // the container's egress block (only the proxy port is reachable);
+  // NODE_USE_ENV_PROXY is layered below so a caller's value wins.
   const envList = proxyEnv.filter(
     e =>
       !e.startsWith('TMPDIR=') &&
       !e.startsWith('NO_PROXY=') &&
-      !e.startsWith('no_proxy='),
+      !e.startsWith('no_proxy=') &&
+      !e.startsWith('NODE_USE_ENV_PROXY='),
   )
   const gitCfg = buildGitConfigEnv({
     safeDirs: [
