@@ -406,24 +406,69 @@ describe('buildMaskedFileBinds', () => {
     store.dispose()
   })
 
-  test('skips a masked file with non-UTF-8 content', () => {
+  describe('non-UTF-8 content (onExtractNoMatch)', () => {
     // 0xFF is never valid in UTF-8. A utf8 read would silently replace it
-    // with U+FFFD and the proxy would inject corrupted bytes; we skip
-    // instead so the misconfiguration surfaces.
+    // with U+FFFD and the proxy would inject corrupted bytes, so masking
+    // cannot apply — and must not skip silently, leaving the credential
+    // readable with no warning.
     const binFile = join(FIXTURE_DIR, 'binary-cred')
-    writeFileSync(binFile, Buffer.from([0x67, 0x68, 0x70, 0x5f, 0xff, 0xfe]))
-    const reg = new SentinelRegistry()
-    const store = new MaskedFileStore()
-    const { binds, degradeToDenyPaths } = buildMaskedFileBinds(
-      [{ path: binFile, mode: 'mask' }],
-      [],
-      reg,
-      store,
-    )
-    expect(binds).toHaveLength(0)
-    expect(degradeToDenyPaths).toHaveLength(0)
-    expect(reg.size).toBe(0)
-    store.dispose()
+    beforeAll(() => {
+      writeFileSync(binFile, Buffer.from([0x67, 0x68, 0x70, 0x5f, 0xff, 0xfe]))
+    })
+
+    test('default → "warn": skipped with a loud stderr warning', () => {
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      const reg = new SentinelRegistry()
+      const store = new MaskedFileStore()
+      const { binds, degradeToDenyPaths } = buildMaskedFileBinds(
+        [{ path: binFile, mode: 'mask' }],
+        [],
+        reg,
+        store,
+      )
+      expect(binds).toHaveLength(0)
+      expect(degradeToDenyPaths).toHaveLength(0)
+      expect(reg.size).toBe(0)
+      expect(warnSpy).toHaveBeenCalledTimes(1)
+      const msg = warnSpy.mock.calls[0]![0] as string
+      expect(msg).toContain('UNPROTECTED')
+      expect(msg).toContain('non-UTF-8')
+      expect(msg).toContain(binFile)
+      warnSpy.mockRestore()
+      store.dispose()
+    })
+
+    test('"deny": entry degrades to read-deny (fail-closed)', () => {
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      const reg = new SentinelRegistry()
+      const store = new MaskedFileStore()
+      const { binds, degradeToDenyPaths } = buildMaskedFileBinds(
+        [{ path: binFile, mode: 'mask', onExtractNoMatch: 'deny' }],
+        [],
+        reg,
+        store,
+      )
+      expect(binds).toHaveLength(0)
+      expect(degradeToDenyPaths).toEqual([realpathSync(binFile)])
+      expect(reg.size).toBe(0)
+      expect(warnSpy).not.toHaveBeenCalled()
+      warnSpy.mockRestore()
+      store.dispose()
+    })
+
+    test('"error": throws with a clear message', () => {
+      const reg = new SentinelRegistry()
+      const store = new MaskedFileStore()
+      expect(() =>
+        buildMaskedFileBinds(
+          [{ path: binFile, mode: 'mask', onExtractNoMatch: 'error' }],
+          [],
+          reg,
+          store,
+        ),
+      ).toThrow(/non-UTF-8.*onExtractNoMatch: "error"/)
+      store.dispose()
+    })
   })
 
   test('ignores deny-mode entries', () => {

@@ -297,8 +297,9 @@ export const CredentialFileConfigSchema = z.object({
         '"mask"; accepted but ignored for "deny".',
     ),
   /**
-   * What to do when `extract` matches nothing in the file at runtime —
-   * or, with `decode`, when no candidate survives verification.
+   * What to do when masking cannot apply at runtime: `extract` matches
+   * nothing, with `decode` no candidate survives verification, or the
+   * file's content is not UTF-8 (binary files cannot be masked).
    *
    * - `"warn"` (default): emit a stderr warning and leave the file
    *   readable as-is inside the sandbox (fail-open). A non-matching
@@ -312,18 +313,18 @@ export const CredentialFileConfigSchema = z.object({
    * - `"error"`: throw at wrap time so nothing runs until the operator
    *   fixes the config.
    *
-   * Only meaningful when `mode` is `"mask"` and `extract` or `decode` is
-   * set; accepted but ignored otherwise.
+   * Only meaningful when `mode` is `"mask"`; accepted but ignored
+   * otherwise.
    */
   onExtractNoMatch: z
     .enum(['warn', 'deny', 'error'])
     .optional()
     .describe(
-      'What to do when extract matches nothing (or, with decode, no ' +
-        'candidate verifies): "warn" (default — stderr warning, file left ' +
-        'readable), "deny" (degrade to mode "deny" — file unreadable), or ' +
-        '"error" (throw at wrap time). Only meaningful with mode "mask" ' +
-        'and extract or decode set.',
+      'What to do when masking cannot apply (extract matches nothing, ' +
+        'with decode no candidate verifies, or the file is not UTF-8): ' +
+        '"warn" (default — stderr warning, file left readable), "deny" ' +
+        '(degrade to mode "deny" — file unreadable), or "error" (throw ' +
+        'at wrap time). Only meaningful with mode "mask".',
     ),
   decode: z
     .enum(['jwt'])

@@ -120,9 +120,10 @@ export interface MaskedFileBuildResult {
   binds: MaskedFileBind[]
   /**
    * Resolved paths of `mode: "mask"` entries that degraded to deny at
-   * runtime — populated when `extract` matches nothing (or, with
-   * `decode`, no candidate verifies) and the entry's `onExtractNoMatch`
-   * is `"deny"`. Callers union these into the read-deny set so the
+   * runtime — populated when masking cannot apply (`extract` matches
+   * nothing, with `decode` no candidate verifies, or the file is not
+   * UTF-8) and the entry's `onExtractNoMatch` is `"deny"`. Callers
+   * union these into the read-deny set so the
    * credential file is unreadable rather than exposed.
    */
   degradeToDenyPaths: string[]
@@ -168,6 +169,11 @@ export interface MaskedFileBuildResult {
  * verified capture's sentinel without re-verification; unverified
  * candidates (left untouched by the decode gate) never mask duplicates.
  *
+ * A file whose content is not UTF-8 cannot be masked either (binary
+ * credential files are not supported in mask mode), so it routes
+ * through the same `onExtractNoMatch` policy — never a silent skip
+ * that leaves the credential readable.
+ *
  * Entries whose path does not exist, is unreadable, or resolves to a
  * directory are skipped with a debug log — same posture as a masked env
  * var that's unset on the host: nothing to protect, and surfacing a hard
@@ -191,7 +197,44 @@ export function buildMaskedFileBinds(
     // of that name, not a character class.
     const realPath = normalizePathForSandbox(f.path, { literal: true })
 
+    // Masking cannot apply to this entry: the entry's
+    // `onExtractNoMatch` decides (see the function doc). Returns
+    // normally when the entry is to be skipped; throws on "error".
+    const maskingCannotApply = (cause: string): void => {
+      const onNoMatch = f.onExtractNoMatch ?? 'warn'
+      if (onNoMatch === 'error') {
+        throw new Error(
+          `credentials.files entry "${f.path}": ${cause} ` +
+            `(onExtractNoMatch: "error"). Fix the config, change to ` +
+            `"warn"/"deny", or remove the entry.`,
+        )
+      }
+      if (onNoMatch === 'deny') {
+        // Fail-closed: the operator declared this file as containing a
+        // credential. Masking can't apply — degrade to deny so the
+        // sandboxed process cannot read the credential at all.
+        logForDebugging(
+          `[credential-mask] ${f.path} has ${cause} — degrading to ` +
+            `mode "deny".`,
+          { level: 'warn' },
+        )
+        degradeToDenyPaths.push(realPath)
+        return
+      }
+      // 'warn' (default): fail-open, but loud on stderr so the
+      // operator fixes the config — never a silent pass-through.
+      const msg =
+        `[sandbox-runtime] WARNING: credentials.files entry ` +
+        `"${f.path}" has ${cause} in the file. The file is left ` +
+        `UNPROTECTED (readable as-is inside the sandbox). Fix the ` +
+        `config, set onExtractNoMatch to "deny" or "error", or remove ` +
+        `the entry.`
+      console.warn(msg)
+      logForDebugging(msg, { level: 'warn' })
+    }
+
     let content: string
+    let nonUtf8 = false
     try {
       const stat = fs.statSync(realPath)
       if (stat.isDirectory()) {
@@ -209,18 +252,21 @@ export function buildMaskedFileBinds(
       const raw = fs.readFileSync(realPath)
       content = raw.toString('utf8')
       if (Buffer.byteLength(content, 'utf8') !== raw.length) {
-        logForDebugging(
-          `[credential-mask] Skipping masked file with non-UTF-8 content ` +
-            `(binary credential files are not supported in mask mode): ` +
-            `${f.path}`,
-          { level: 'warn' },
-        )
-        continue
+        // Handled after the try: the "error" policy throws, and the
+        // catch below would swallow it as an unreadable file.
+        nonUtf8 = true
       }
     } catch (err) {
       logForDebugging(
         `[credential-mask] Skipping masked file (unreadable on host): ` +
           `${f.path} — ${(err as Error).message}`,
+      )
+      continue
+    }
+    if (nonUtf8) {
+      maskingCannotApply(
+        'non-UTF-8 content (binary credential files are not ' +
+          'supported in mask mode)',
       )
       continue
     }
@@ -312,38 +358,7 @@ export function buildMaskedFileBinds(
               : `decode "jwt" with pattern "${pattern}" that matched no ` +
                 `verified JWT`
             : `extract pattern "${pattern}" that matched nothing`
-        const onNoMatch = f.onExtractNoMatch ?? 'warn'
-        if (onNoMatch === 'error') {
-          throw new Error(
-            `credentials.files entry "${f.path}": ${cause} ` +
-              `(onExtractNoMatch: "error"). Fix the config, change to ` +
-              `"warn"/"deny", or remove the entry.`,
-          )
-        }
-        if (onNoMatch === 'deny') {
-          // Fail-closed: the operator declared this file as containing a
-          // credential. Masking can't apply — degrade to deny so the
-          // sandboxed process cannot read the credential at all.
-          logForDebugging(
-            `[credential-mask] ${f.path} has ${cause} — degrading to ` +
-              `mode "deny".`,
-            { level: 'warn' },
-          )
-          degradeToDenyPaths.push(realPath)
-          continue
-        }
-        // 'warn' (default): fail-open. A non-matching config is an error
-        // to surface, not a reason to block file access. Skip the entry
-        // (no bind, no deny) — the file stays readable via the root mount
-        // — and warn loudly on stderr so the operator fixes the config.
-        const msg =
-          `[sandbox-runtime] WARNING: credentials.files entry ` +
-          `"${f.path}" has ${cause} in the file. The file is left ` +
-          `UNPROTECTED (readable as-is inside the sandbox). Fix the ` +
-          `config, set onExtractNoMatch to "deny" or "error", or remove ` +
-          `the entry.`
-        console.warn(msg)
-        logForDebugging(msg, { level: 'warn' })
+        maskingCannotApply(cause)
         continue
       }
       fakeContent = extracted.fakeContent
