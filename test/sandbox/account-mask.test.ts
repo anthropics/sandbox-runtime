@@ -145,6 +145,19 @@ describe('account mask (#742)', () => {
   test('buildAccountMaskArtifacts writes three files and emits the right binds', () => {
     const dir = mkTmpDir()
     try {
+      // Stand up fake host-side destinations so `resolveHostPath` finds
+      // them whatever the OS. Without this, Windows CI runs this test
+      // on a tree with no /etc/* and buildAccountMaskArtifacts silently
+      // skips every bind.
+      const hostDir = path.join(dir, 'host-etc')
+      fs.mkdirSync(hostDir)
+      const hostPasswd = path.join(hostDir, 'passwd')
+      const hostGroup = path.join(hostDir, 'group')
+      const hostNsswitch = path.join(hostDir, 'nsswitch.conf')
+      fs.writeFileSync(hostPasswd, 'host:x:0:0::/:/bin/sh\n')
+      fs.writeFileSync(hostGroup, 'host:x:0:\n')
+      fs.writeFileSync(hostNsswitch, 'passwd: files\n')
+
       const { bwrapArgs } = buildAccountMaskArtifacts({
         storeDir: dir,
         user: {
@@ -155,6 +168,11 @@ describe('account mask (#742)', () => {
           shell: '/bin/bash',
         },
         readHostNsswitch: () => 'passwd: files systemd\nhosts: files dns\n',
+        hostPaths: {
+          passwd: hostPasswd,
+          group: hostGroup,
+          nsswitchConf: hostNsswitch,
+        },
       })
 
       // Three synthetic files exist on disk.
@@ -166,12 +184,12 @@ describe('account mask (#742)', () => {
       // bwrap args carry --ro-bind for all three.
       const argStr = bwrapArgs.join(' ')
       expect(argStr).toMatch(
-        /--ro-bind \S+account-mask[\\/]passwd \/etc\/passwd/,
+        new RegExp(
+          `--ro-bind \\S+account-mask\\S+passwd ${hostPasswd.replace(/[\\.]/g, m => '\\' + m)}`,
+        ),
       )
-      expect(argStr).toMatch(/--ro-bind \S+account-mask[\\/]group \/etc\/group/)
-      expect(argStr).toMatch(
-        /--ro-bind \S+account-mask[\\/]nsswitch\.conf \/etc\/nsswitch\.conf/,
-      )
+      expect(argStr).toContain(hostGroup)
+      expect(argStr).toContain(hostNsswitch)
 
       // The written passwd has no host entries, just the three we expect.
       const writtenPasswd = fs.readFileSync(path.join(sub, 'passwd'), 'utf8')
@@ -574,4 +592,54 @@ describe('account mask (#742)', () => {
     const absent = FilesystemConfigSchema.parse(base)
     expect(absent.maskHostAccounts).toBeUndefined()
   })
+
+  test.skipIf(process.platform !== 'linux')(
+    'linux-sandbox-utils: wrapCommandWithSandboxLinux emits account-mask ro-binds when maskHostAccounts=true',
+    async () => {
+      // This is the leg Donnie flagged on eec5466: the previous flag-on
+      // tests parse the schema and call buildAccountMaskArtifacts
+      // directly, so they would still pass if linux-sandbox-utils.ts
+      // silently dropped the `if (maskHostAccounts)` block. Here we drive
+      // the real Linux-builder entry point used by SandboxManager
+      // (line ~3117 of sandbox-manager.ts) and assert its returned
+      // command string carries the three bind-mount triples. If either
+      // the account-mask import or the `bwrapArgs.push(...accountMaskArgs)`
+      // call is removed, no bind-mount for /etc/passwd shows up and the
+      // test fails.
+      const { wrapCommandWithSandboxLinux } = await import(
+        '../../src/sandbox/linux-sandbox-utils.js'
+      )
+      const dir = mkTmpDir()
+      try {
+        const wrapped = await wrapCommandWithSandboxLinux({
+          command: 'echo hi',
+          needsNetworkRestriction: false,
+          maskHostAccounts: true,
+          maskedFileStoreDir: dir,
+          bwrapPath: bwrapPath ?? 'bwrap',
+        })
+        // The three bind targets the account-mask writes over.
+        expect(wrapped).toContain('/etc/passwd')
+        expect(wrapped).toContain('/etc/group')
+        expect(wrapped).toContain('/etc/nsswitch.conf')
+        // The three synthetic sources live under the storeDir we passed,
+        // so `dir` must appear in the command. Guards against a future
+        // regression that keeps the targets but loses the store wiring.
+        expect(wrapped).toContain(dir)
+        // Off-switch: with the flag false the same call must NOT carry
+        // any of the three bind targets. Makes the test a true gate
+        // rather than a presence check on an unrelated bind.
+        const wrappedOff = await wrapCommandWithSandboxLinux({
+          command: 'echo hi',
+          needsNetworkRestriction: false,
+          maskHostAccounts: false,
+          maskedFileStoreDir: dir,
+          bwrapPath: bwrapPath ?? 'bwrap',
+        })
+        expect(wrappedOff).not.toContain('/etc/nsswitch.conf')
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
 })

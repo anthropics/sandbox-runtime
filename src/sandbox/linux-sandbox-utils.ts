@@ -3591,13 +3591,18 @@ export async function wrapCommandWithSandboxLinux(
     (setEnvVars !== undefined && Object.keys(setEnvVars).length > 0)
   const hasGitConfig = (gitSafeDirectories?.length ?? 0) > 0
 
-  // Check if we need any sandboxing
+  // Check if we need any sandboxing. `maskHostAccounts` is a sandboxing
+  // signal in its own right: a caller who only sets it (no read/write
+  // restrictions) still wants /etc/passwd masked and the sandbox has to
+  // start to attach the ro-binds. Without this, the flag is silently
+  // ignored on a restriction-free invocation.
   if (
     !needsNetworkRestriction &&
     !hasReadRestrictions &&
     !hasWriteRestrictions &&
     !hasEnvRestrictions &&
-    !hasGitConfig
+    !hasGitConfig &&
+    !maskHostAccounts
   ) {
     return command
   }
