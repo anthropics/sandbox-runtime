@@ -28,6 +28,10 @@ export const DANGEROUS_FILES = [
   '.profile',
   '.ripgreprc',
   '.mcp.json',
+  // Claude Code settings can carry hooks and `apiKeyHelper`, which it
+  // runs on the host — a sandboxed write here is host code execution.
+  '.claude/settings.json',
+  '.claude/settings.local.json',
 ] as const
 
 /**

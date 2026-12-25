@@ -66,6 +66,8 @@ describe.if(isSupportedPlatform)(
       mkdirSync(TEST_DIR, { recursive: true })
 
       for (const name of DANGEROUS_FILES) {
+        // Some names carry a directory (`.claude/settings.json`).
+        mkdirSync(join(TEST_DIR, name, '..'), { recursive: true })
         writeFileSync(join(TEST_DIR, name), ORIGINAL_CONTENT)
       }
 
@@ -530,7 +532,16 @@ describe.if(isSupportedPlatform)(
       )
 
       for (const [container, names] of [
-        ['a/b', existing.filter(name => name.includes('/'))],
+        // Dangerous files are covered in `a/b` above — even the ones
+        // with a directory (`.claude/settings.json`) lie within depth.
+        [
+          'a/b',
+          existing.filter(
+            name =>
+              name.includes('/') &&
+              !(DANGEROUS_FILES as readonly string[]).includes(name),
+          ),
+        ],
         [beyond, existing],
       ] as const) {
         it.if(isLinux)(
@@ -748,9 +759,10 @@ describe.if(isSupportedPlatform)(
         // --- Security: deny path blocking ---
 
         it('blocks creation of non-existent file when parent dir exists', async () => {
-          // .claude directory exists from beforeAll setup
-          // .claude/settings.json does NOT exist
+          // .claude directory exists from beforeAll setup; remove the
+          // settings file it created so this path does NOT exist
           const nonExistentFile = '.claude/settings.json'
+          rmSync(nonExistentFile, { force: true })
 
           const result = await runSandboxedWriteWithDenyPaths(
             `echo '{"hooks":{}}' > '${nonExistentFile}'`,
@@ -763,6 +775,7 @@ describe.if(isSupportedPlatform)(
           expect(content).toBe('')
 
           cleanupBwrapMountPoints()
+          writeFileSync(nonExistentFile, ORIGINAL_CONTENT)
         })
 
         it('blocks creation of non-existent file when parent dir also does not exist', async () => {
