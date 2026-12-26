@@ -14,7 +14,7 @@ export interface RipgrepConfig {
  * @param target Target directory or file to search
  * @param abortSignal AbortSignal to cancel the operation
  * @param config Ripgrep configuration (command and optional args)
- * @returns Array of matching lines (one per line of output)
+ * @returns Array of the paths ripgrep listed
  * @throws RipgrepError if ripgrep exits with non-zero status (except exit code 1 which means no matches)
  */
 export async function ripGrep(
@@ -25,7 +25,7 @@ export async function ripGrep(
 ): Promise<string[]> {
   const { command, args: commandArgs = [], argv0 } = config
 
-  const child = spawn(command, [...commandArgs, ...args, target], {
+  const child = spawn(command, [...commandArgs, '--null', ...args, target], {
     argv0,
     signal: abortSignal,
     timeout: 10_000,
@@ -42,16 +42,16 @@ export async function ripGrep(
   ])
 
   if (code === 0) {
-    return stdout.trim().split('\n').filter(Boolean)
+    return stdout.split('\0').filter(Boolean)
   }
   if (code === 1) {
     // Exit code 1 means "no matches found" - this is normal
     return []
   }
-  // Whole lines only: killed, it can leave half of one.
+  // Whole names only: killed, it can leave half of one.
   throw new RipgrepError(
     `ripgrep failed with exit code ${code}: ${stderr}`,
-    stdout.split('\n').slice(0, -1).filter(Boolean),
+    stdout.split('\0').slice(0, -1).filter(Boolean),
     stderr,
   )
 }
