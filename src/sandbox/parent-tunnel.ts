@@ -1,10 +1,10 @@
 /**
- * srt-proxy's `--parent-proxy`: the upstream leg of a terminated connection,
- * carried in a CONNECT tunnel through another proxy.
+ * The upstream leg of a terminated connection, carried in a CONNECT tunnel
+ * through another proxy: srt-proxy's `--parent-proxy`, or the sandbox's
+ * `parentProxy` (parent-proxy.ts) for a host that does not bypass it.
  *
- * The parent may enforce a policy of its own. So unlike the sandbox's
- * `parentProxy` (parent-proxy.ts), no host bypasses it, and the client is
- * told why it refused.
+ * The parent may enforce a policy of its own, and the client is told why it
+ * refused.
  */
 
 import { constants } from 'node:fs'
@@ -26,6 +26,10 @@ export type ParentTunnel = {
   url: URL
   /** Holds a bearer token for the parent. Read for each tunnel, so the host can renew it. */
   tokenFile?: string
+  /** Proxy-Authorization value from the parent URL's userinfo, when it has any. */
+  authHeader?: string
+  /** What to tell the client on a 407 when no credential was configured. */
+  missingCredentialMessage?: (status: string) => string
 }
 
 /** A request failed on its way through the parent. The client is shown `message`. */
@@ -177,7 +181,7 @@ const UNREACHABLE =
   /^(ECONN\w+|EPIPE|E(HOST|NET)\w+|ENOTFOUND|EAI_AGAIN|ESERVFAIL|ETIMED?OUT)$/
 
 async function openTunnel(
-  { url, tokenFile }: ParentTunnel,
+  { url, tokenFile, authHeader, missingCredentialMessage }: ParentTunnel,
   destHost: string,
   destPort: number,
   signal: AbortSignal,
@@ -192,7 +196,7 @@ async function openTunnel(
     return await openConnectTunnel({
       destHost,
       destPort,
-      authHeader: token && `Bearer ${token}`,
+      authHeader: token ? `Bearer ${token}` : authHeader,
       readyEvent: secure ? 'secureConnect' : 'connect',
       // Called on the module object, as node:https does, so that a check an
       // embedder adds to tls.connect covers this hop too.
@@ -211,11 +215,16 @@ async function openTunnel(
           .once('connect', () => (reached = true)),
     })
   } catch (err) {
-    if (err instanceof ConnectRefusedError)
+    if (err instanceof ConnectRefusedError) {
+      let statusLine = err.statusLine
+      if (token) statusLine = statusLine.split(token).join('***')
+      if (authHeader) statusLine = statusLine.split(authHeader).join('***')
       throw refusal(
-        token ? err.statusLine.split(token).join('***') : err.statusLine,
-        token !== undefined,
+        statusLine,
+        token !== undefined ? 'token' : authHeader ? 'basic' : undefined,
+        missingCredentialMessage,
       )
+    }
     const { code, message } = err as NodeJS.ErrnoException
     if (code !== undefined && !UNREACHABLE.test(code))
       throw new ParentTunnelError(
@@ -236,13 +245,20 @@ async function openTunnel(
   }
 }
 
-function refusal(statusLine: string, sentToken: boolean): ParentTunnelError {
+function refusal(
+  statusLine: string,
+  credential: 'token' | 'basic' | undefined,
+  missingCredentialMessage?: (status: string) => string,
+): ParentTunnelError {
   const status = /^HTTP\/1\.[01] ([ -~]{3,300})/.exec(statusLine)?.[1]
   if (status?.startsWith('407'))
     return new ParentTunnelError(
-      sentToken
+      credential === 'token'
         ? `the parent proxy refused this machine's proxy token (${status}). Signing in to the site won't help: ask whoever runs that proxy for a new token`
-        : `the parent proxy asks for authentication (${status}), and srt-proxy has no token for it. Signing in to the site won't help: ask whoever runs srt-proxy`,
+        : credential === 'basic'
+          ? `the parent proxy refused the configured proxy credentials (${status}). Signing in to the site won't help: ask whoever runs that proxy`
+          : (missingCredentialMessage?.(status) ??
+            `the parent proxy asks for authentication (${status}), and srt-proxy has no token for it. Signing in to the site won't help: ask whoever runs srt-proxy`),
       true,
     )
   const text = `the parent proxy refused the connection (${status ?? 'not HTTP'})`

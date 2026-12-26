@@ -1,8 +1,15 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
+import { describeWithTls } from '../helpers/emitted-connections.js'
+import { readFileSync } from 'node:fs'
 import { createServer as createHttpServer, type Server } from 'node:http'
-import { connect, type Socket } from 'node:net'
+import { createServer as createHttpsServer } from 'node:https'
+import { connect, type LookupFunction, type Socket } from 'node:net'
 import { type AddressInfo } from 'node:net'
+import { connect as tlsConnect } from 'node:tls'
+import { join } from 'node:path'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
+import { createMitmCA } from '../../src/sandbox/mitm-ca.js'
+import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
 import { resolveParentProxy } from '../../src/sandbox/parent-proxy.js'
 
 /**
@@ -121,6 +128,201 @@ describe('parent-proxy: HTTP CONNECT tunnelling', () => {
       await new Promise<void>(r => rewritingParent.close(() => r()))
     }
   })
+})
+
+// Issue #868: TLS termination must not bypass parentProxy. The parent
+// rewrites the CONNECT target to a local HTTPS origin, so success proves
+// the terminated upstream leg chained through it instead of resolving and
+// dialing upstream.example directly.
+//
+// The client is an in-process Node TLS request, not system curl: Windows
+// Schannel curl cannot verify the fixture CA without --ssl-no-revoke, and
+// the revocation check it then skips is not what this test is about.
+describeWithTls('parent-proxy: TLS-terminated upstream leg', () => {
+  type Setup = {
+    srtPort: number
+    upstreamPort: number
+    caPem: string
+    connects: string[]
+    authHeaders: Array<string | undefined>
+    close: () => Promise<void>
+  }
+
+  async function setup(options: {
+    noProxy: string
+    parentCredentials?: string
+    parentAnswer?: string
+    directLookup?: boolean
+  }): Promise<Setup> {
+    const fixtureDir = join(import.meta.dir, '..', 'fixtures', 'tls-terminate')
+    const caCert = join(fixtureDir, 'ca.crt')
+    const caPem = readFileSync(caCert, 'utf8')
+    const ca = createMitmCA({
+      caCertPath: caCert,
+      caKeyPath: join(fixtureDir, 'ca.key'),
+    })
+    const leaf = mintLeafCert(ca, 'upstream.example')
+    const leafOnly = leaf.certPem.match(
+      /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----\r?\n?/,
+    )![0]
+    const upstream = createHttpsServer(
+      { cert: leafOnly, key: leaf.keyPem },
+      (_req, res) => res.end('hello-through-parent'),
+    )
+    await new Promise<void>(r => upstream.listen(0, '127.0.0.1', r))
+    const upstreamPort = (upstream.address() as AddressInfo).port
+
+    const connects: string[] = []
+    const authHeaders: Array<string | undefined> = []
+    const parent = createHttpServer()
+    parent.on('connect', (req, clientSock) => {
+      connects.push(req.url!)
+      authHeaders.push(req.headers['proxy-authorization'])
+      if (options.parentAnswer) {
+        clientSock.end(`HTTP/1.1 ${options.parentAnswer}\r\n\r\n`)
+        return
+      }
+      const up = connect(upstreamPort, '127.0.0.1', () => {
+        clientSock.write('HTTP/1.1 200 OK\r\n\r\n')
+        up.pipe(clientSock)
+        clientSock.pipe(up)
+      })
+      up.on('error', () => clientSock.destroy())
+    })
+    await new Promise<void>(r => parent.listen(0, '127.0.0.1', r))
+    const parentPort = (parent.address() as AddressInfo).port
+
+    // Direct dials resolve upstream.example to the local origin, so the
+    // NO_PROXY case can succeed without the parent.
+    const lookup = ((_hostname, opts, callback) => {
+      if (typeof opts === 'object' && opts.all)
+        callback(null, [{ address: '127.0.0.1', family: 4 }])
+      else callback(null, '127.0.0.1', 4)
+    }) as LookupFunction
+
+    const srt = createHttpProxyServer({
+      filter: () => true,
+      mitmCA: ca,
+      tlsTerminateUpstreamCA: caPem,
+      lookupFor: options.directLookup ? () => lookup : undefined,
+      parentProxy: resolveParentProxy({
+        https: `http://${options.parentCredentials ?? ''}127.0.0.1:${parentPort}`,
+        noProxy: options.noProxy,
+      }),
+    })
+    await new Promise<void>(r => srt.listen(0, '127.0.0.1', () => r()))
+    const srtPort = (srt.address() as AddressInfo).port
+
+    return {
+      srtPort,
+      upstreamPort,
+      caPem,
+      connects,
+      authHeaders,
+      close: async () => {
+        await Promise.all([
+          new Promise<void>(r => srt.close(() => r())),
+          new Promise<void>(r => parent.close(() => r())),
+          new Promise<void>(r => upstream.close(() => r())),
+        ])
+      },
+    }
+  }
+
+  test('terminated HTTPS CONNECTs through parentProxy with its credentials', async () => {
+    const s = await setup({
+      noProxy: '',
+      parentCredentials: 'proxy-user:proxy-pass@',
+    })
+    try {
+      const reply = await httpsGetThroughProxy(s)
+      expect(reply).toContain('hello-through-parent')
+      expect(s.connects).toEqual([`upstream.example:${s.upstreamPort}`])
+      expect(s.authHeaders).toEqual([
+        `Basic ${Buffer.from('proxy-user:proxy-pass').toString('base64')}`,
+      ])
+    } finally {
+      await s.close()
+    }
+  })
+
+  test('NO_PROXY host dials directly and never reaches the parent', async () => {
+    const s = await setup({
+      noProxy: 'upstream.example',
+      parentCredentials: 'proxy-user:proxy-pass@',
+      directLookup: true,
+    })
+    try {
+      const reply = await httpsGetThroughProxy(s)
+      expect(reply).toContain('hello-through-parent')
+      expect(s.connects).toEqual([])
+      expect(s.authHeaders).toEqual([])
+    } finally {
+      await s.close()
+    }
+  })
+
+  test('a parent 407 with no credential configured says so plainly', async () => {
+    const s = await setup({
+      noProxy: '',
+      parentAnswer: '407 Proxy Authentication Required',
+    })
+    try {
+      const reply = await httpsGetThroughProxy(s)
+      expect(s.connects).toEqual([`upstream.example:${s.upstreamPort}`])
+      expect(s.authHeaders).toEqual([undefined])
+      expect(reply).toContain('no proxy credential is configured for it')
+      expect(reply).not.toContain('srt-proxy has no token')
+    } finally {
+      await s.close()
+    }
+  })
+
+  /** CONNECT to SRT, TLS with the fixture CA, then one GET. Returns raw reply. */
+  function httpsGetThroughProxy(s: Setup): Promise<string> {
+    const authority = `upstream.example:${s.upstreamPort}`
+    return new Promise((resolve, reject) => {
+      const raw = connect(s.srtPort, '127.0.0.1', () => {
+        raw.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`)
+      })
+      const timer = setTimeout(
+        () => reject(new Error('timed out waiting for reply')),
+        10_000,
+      )
+      raw.once('error', err => {
+        clearTimeout(timer)
+        reject(err)
+      })
+      raw.once('data', chunk => {
+        const status = chunk.toString().split('\r\n')[0]
+        if (!status.includes(' 200 ')) {
+          clearTimeout(timer)
+          raw.destroy()
+          return reject(new Error(`CONNECT failed: ${status}`))
+        }
+        const tls = tlsConnect(
+          { socket: raw, ca: s.caPem, servername: 'upstream.example' },
+          () => {
+            tls.write(
+              'GET /hello HTTP/1.1\r\nHost: upstream.example\r\n' +
+                'Connection: close\r\n\r\n',
+            )
+          },
+        )
+        let reply = ''
+        tls.setEncoding('utf8')
+        tls.on('data', c => (reply += c))
+        tls.on('error', err => {
+          clearTimeout(timer)
+          reject(err)
+        })
+        tls.on('close', () => {
+          clearTimeout(timer)
+          resolve(reply)
+        })
+      })
+    })
+  }
 })
 
 /** Issue CONNECT to proxyPort, then GET path over the tunnel. Returns body. */

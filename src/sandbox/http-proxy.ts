@@ -242,8 +242,9 @@ export interface HttpProxyServerOptions {
 
   /**
    * Optional upstream HTTP proxy. When present, direct-connect traffic (i.e.
-   * not routed via mitmProxy) is tunnelled through this parent instead of
-   * connecting directly. NO_PROXY-matched hosts still connect directly.
+   * not routed via mitmProxy) and the upstream leg of TLS-terminated
+   * connections are tunnelled through this parent instead of connecting
+   * directly. NO_PROXY-matched hosts still connect directly.
    */
   parentProxy?: ResolvedParentProxy
 
@@ -854,6 +855,15 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         }
         if (peeked.isTLS) {
           disarmDecisionWindowEof()
+          // The terminated upstream leg follows the same parent-proxy
+          // selection as an opaque CONNECT: HTTPS proxy URL, NO_PROXY and
+          // loopback bypass included. parentTunnel (srt-proxy) still wins
+          // when set, because no host may bypass that parent.
+          const parentUrl =
+            options.parentProxy &&
+            !shouldBypassParentProxy(options.parentProxy, hostname)
+              ? selectParentProxyUrl(options.parentProxy, { isHttps: true })
+              : undefined
           terminateAndForward(
             options.mitmCA,
             options.filterRequest,
@@ -866,7 +876,16 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
               port,
               upstreamCA: options.tlsTerminateUpstreamCA,
               lookup,
-              parentTunnel: options.parentTunnel,
+              parentTunnel:
+                options.parentTunnel ??
+                (parentUrl
+                  ? {
+                      url: parentUrl,
+                      authHeader: proxyAuthHeader(parentUrl),
+                      missingCredentialMessage: status =>
+                        `the parent proxy asks for authentication (${status}), and no proxy credential is configured for it. Signing in to the site won't help: ask whoever runs that proxy`,
+                    }
+                  : undefined),
               stripResponseHeaders: options.stripResponseHeaders,
               requireHostMatch: options.requireHostMatch,
               maxHeaderSize: options.maxHeaderSize,

@@ -1331,7 +1331,6 @@ async function forwardUpstream(
     return
   }
 
-  // TODO(terminating-tls): honour the sandbox's parentProxy for the upstream leg.
   const upstream = httpsRequest(
     {
       ...direct,
