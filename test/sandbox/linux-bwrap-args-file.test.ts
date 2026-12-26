@@ -410,14 +410,18 @@ describe.if(isLinux)('bwrap --args for over-long profiles', () => {
 
     // Each thing the refusal advises lowers their share.
     expect((await shares({ allowOnly: [first!, second!] })).mandatory).toBe(
-      // A write root is no pin.
-      2 * 9,
+      // Each allowWrite root gets its own mandatory denies (15 mounts * 3 args).
+      2 * 45,
     )
     expect((await shares({ mandatoryDenySearchDepth: 2 })).mandatory).toBe(
       none.mandatory,
     )
     process.chdir(first!)
-    expect((await shares()).mandatory).toBeLessThan(ten.mandatory)
+    // Narrowing allowOnly to `first` (not just chdir'ing while BASE remains
+    // writable) stops scanning the other repositories under BASE.
+    expect((await shares({ allowOnly: [first!] })).mandatory).toBeLessThan(
+      ten.mandatory,
+    )
   })
 
   it('refuses a mount path with a NUL byte whether or not the profile fits the command line', async () => {

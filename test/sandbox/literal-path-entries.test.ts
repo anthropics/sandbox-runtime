@@ -1377,7 +1377,9 @@ describe.if(isLinux)(
           const { denied, stdout } = await wrapsWith(name, elsewhere)
           expect(denied).toEqual([join(locked, name)])
           expect(stdout).not.toContain('CREATED')
-          expect(stdout).toContain('WROTE')
+          // allowWrite: [root] is scanned even when cwd is elsewhere, so the
+          // unreadable folder is denied whole and `a.pem` stays protected.
+          expect(stdout).not.toContain('WROTE')
           expect(stdout).toContain('END')
           expect(existsSync(join(locked, name))).toBe(false)
 

@@ -7,6 +7,7 @@ import {
   samePathEntries,
   spelledOf,
   withOtherReadings,
+  writeNamesOf,
   writeRootsOf,
   type PathListKind,
 } from './path-entries.js'
@@ -68,7 +69,7 @@ import {
   checkLinuxDependencies,
   type SandboxDependencyCheck,
   cleanupBwrapMountPoints,
-  linuxGetCwdMandatoryDenyPaths,
+  linuxGetStaticMandatoryDenyPaths,
 } from './linux-sandbox-utils.js'
 import { expandReadDenyGlobLinuxSteps } from './read-deny-glob.js'
 import {
@@ -1448,7 +1449,10 @@ async function initializeSteps(
           // them, so the monitor must not judge by them either.
           ...(config.filesystem.disabled || monitoredWrites.allowByDefault
             ? []
-            : linuxGetCwdMandatoryDenyPaths(getAllowGitConfig())),
+            : linuxGetStaticMandatoryDenyPaths(
+                getAllowGitConfig(),
+                writeNamesOf(monitoredWrites)?.allowOnly ?? [],
+              )),
         ],
         ignoreViolations: config.ignoreViolations,
         resolveCommandText,
