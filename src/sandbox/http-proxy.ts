@@ -15,6 +15,7 @@ import {
   createByteBudget,
   gateSocketOnBufferedBody,
 } from './emitted-connection.js'
+import { closeAfterFlush } from './tls-terminate-proxy.js'
 import { CRL_PATH, type MitmCA } from './mitm-ca.js'
 import {
   decideAndRespond,
@@ -991,7 +992,11 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       // discard them. Only destroy when the upstream closed without a clean
       // end (e.g. a reset), where there is no flush to preserve.
       upstream.on('close', () => {
-        if (!socket.writableEnded) socket.destroy()
+        if (socket.writableEnded) {
+          closeAfterFlush(socket, () => {})
+        } else {
+          socket.destroy()
+        }
       })
     } catch (err) {
       logForDebugging(`Error handling CONNECT: ${err}`, { level: 'error' })

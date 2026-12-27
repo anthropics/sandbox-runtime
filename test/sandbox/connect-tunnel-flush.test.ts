@@ -8,18 +8,9 @@ import {
 import type { Duplex } from 'node:stream'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
 
-/**
- * Regression for issue #877: a CONNECT tunnel used to drop the tail of a
- * response when the origin closed first. `upstream.pipe(socket)` had already
- * called `socket.end()` (so its writable buffer still held queued bytes), and
- * `upstream.on('close', () => socket.destroy())` discarded those bytes.
- *
- * The test drives a CONNECT through the proxy and checks that, once the
- * origin has ended the response, the proxy-side client socket is not
- * destroyed — its buffered bytes must be allowed to drain to the client.
- */
-
 const HOST = '127.0.0.1'
+const PAYLOAD_SIZE = 256 * 1024
+const CONNECT_RESPONSE = 'HTTP/1.1 200 Connection Established\r\n\r\n'
 
 const servers: Server[] = []
 const sockets: Socket[] = []
@@ -46,12 +37,12 @@ function listen(server: Server): Promise<number> {
 }
 
 describe('CONNECT tunnel response flush', () => {
-  test('the origin closing does not destroy an already-ended client socket', async () => {
+  test('the origin ending preserves every queued response byte', async () => {
     // Origin writes a body then closes. pipe() calls socket.end() on 'end';
     // the buggy destroy() ran on the following 'close'.
     const origin = createNetServer(socket => {
       socket.on('error', () => {})
-      socket.end(Buffer.alloc(256 * 1024, 0x61))
+      socket.end(Buffer.alloc(PAYLOAD_SIZE, 0x61))
     })
     servers.push(origin)
     const originPort = await listen(origin)
@@ -77,27 +68,79 @@ describe('CONNECT tunnel response flush', () => {
     const client = connect(proxyPort, HOST)
     sockets.push(client)
     client.on('error', () => {})
-    client.resume()
-
     client.write(
       `CONNECT ${HOST}:${originPort} HTTP/1.1\r\n` +
         `Host: ${HOST}:${originPort}\r\n\r\n`,
     )
 
-    await new Promise<void>((resolve, reject) => {
+    const received = await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = []
       const timer = setTimeout(
         () => reject(new Error('timed out waiting for the tunnel to close')),
         3_000,
       )
+      client.on('data', chunk => chunks.push(Buffer.from(chunk)))
       client.once('close', () => {
         clearTimeout(timer)
-        resolve()
+        resolve(Buffer.concat(chunks))
       })
     })
 
     expect(captured).toBeDefined()
-    // The proxy-side socket must have been ended by pipe() (writableEnded
-    // true), and must never have been destroyed while in that state.
     expect(destroyStates).not.toContain(true)
+    const marker = Buffer.from(CONNECT_RESPONSE)
+    const markerIndex = received.indexOf(marker)
+    expect(markerIndex).toBeGreaterThanOrEqual(0)
+    const payload = received.subarray(markerIndex + marker.length)
+    expect(payload.length).toBe(PAYLOAD_SIZE)
+    expect(payload).toEqual(Buffer.alloc(PAYLOAD_SIZE, 0x61))
+  })
+
+  test('an origin reset destroys a socket that was not cleanly ended', async () => {
+    const origin = createNetServer(socket => {
+      socket.on('error', () => {})
+      socket.resetAndDestroy()
+    })
+    servers.push(origin)
+    const originPort = await listen(origin)
+
+    const destroyStates: boolean[] = []
+    let resolveDestroyed!: (value: void | PromiseLike<void>) => void
+    const destroyed = new Promise<void>(resolve => {
+      resolveDestroyed = resolve
+    })
+    const proxy = createHttpProxyServer({
+      filter: (_port, _host, socket) => {
+        const originalDestroy = socket.destroy.bind(socket)
+        socket.destroy = ((...args: Parameters<Duplex['destroy']>) => {
+          destroyStates.push(socket.writableEnded)
+          resolveDestroyed()
+          return originalDestroy(...args)
+        }) as Duplex['destroy']
+        return true
+      },
+    })
+    servers.push(proxy)
+    const proxyPort = await listen(proxy)
+
+    const client = connect(proxyPort, HOST)
+    sockets.push(client)
+    client.on('error', () => {})
+    client.write(
+      `CONNECT ${HOST}:${originPort} HTTP/1.1\r\n` +
+        `Host: ${HOST}:${originPort}\r\n\r\n`,
+    )
+
+    await Promise.race([
+      destroyed,
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error('timed out waiting for proxy socket destroy')),
+          3_000,
+        ),
+      ),
+    ])
+
+    expect(destroyStates).toContain(false)
   })
 })
