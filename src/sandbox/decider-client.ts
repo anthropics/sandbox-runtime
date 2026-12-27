@@ -229,12 +229,13 @@ export type DeciderHello = z.infer<typeof helloSchema>
 /**
  * Where a credential class's value goes. The first rule whose class and
  * host (when given) match wins; with none, the value goes as
- * `Authorization: Bearer <value>`.
+ * `Authorization: Bearer <value>`. A basic rule with no `user` takes a value
+ * that is already the base64 of `user:password`.
  */
 export type CredentialPlacement = {
   class?: string
   host?: string
-} & ({ scheme: 'bearer' } | { scheme: 'basic'; user: string })
+} & ({ scheme: 'bearer' } | { scheme: 'basic'; user?: string })
 
 export type DeciderOptions = {
   input: Readable
@@ -418,10 +419,11 @@ export function createDecider(opts: DeciderOptions): Decider {
         (p.host === undefined || p.host === host),
     )
     if (rule?.scheme === 'basic') {
-      return [
-        'authorization',
-        'Basic ' + Buffer.from(`${rule.user}:${value}`).toString('base64'),
-      ]
+      const pair =
+        rule.user === undefined
+          ? value
+          : Buffer.from(`${rule.user}:${value}`).toString('base64')
+      return ['authorization', `Basic ${pair}`]
     }
     return ['authorization', `Bearer ${value}`]
   }

@@ -6,6 +6,7 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { connect, isIP } from 'node:net'
 import { URL } from 'node:url'
+import { inspect } from 'node:util'
 import { logForDebugging } from '../utils/debug.js'
 import { encodedCommandFromProxyUser } from './sandbox-utils.js'
 import {
@@ -50,6 +51,7 @@ import {
 } from './body-substitution.js'
 import type { PlanSigv4 } from './credential-aws-pairs.js'
 import type { ResolvedParentProxy } from './parent-proxy.js'
+import type { ParentTunnel } from './parent-tunnel.js'
 import { isResolvedAddressDenied } from './resolved-address-guard.js'
 import {
   canonicalizeHost,
@@ -68,6 +70,32 @@ import {
   stripBrackets,
   stripHopByHop,
 } from './parent-proxy.js'
+
+// Fixed fields only: an error's message, cause and stack can carry whatever
+// the failing call held, such as a proxy URL with credentials in it.
+function describeError(error: unknown): string {
+  if (error instanceof Error) {
+    const details = error as Error & {
+      code?: unknown
+      errno?: unknown
+      syscall?: unknown
+      address?: unknown
+      port?: unknown
+    }
+    return inspect(
+      {
+        name: details.name,
+        code: details.code,
+        errno: details.errno,
+        syscall: details.syscall,
+        address: details.address,
+        port: details.port,
+      },
+      { depth: 0, breakLength: Infinity },
+    )
+  }
+  return typeof error
+}
 
 export interface HttpProxyServerOptions {
   /**
@@ -220,6 +248,13 @@ export interface HttpProxyServerOptions {
   parentProxy?: ResolvedParentProxy
 
   /**
+   * A proxy that carries the upstream leg of every TLS-terminated request.
+   * Requests sent without a CONNECT are then refused. With
+   * `refuseOpaqueTunnels`, that leaves no way around it.
+   */
+  parentTunnel?: ParentTunnel
+
+  /**
    * Name resolution for DIRECT dials (opaque CONNECT tunnel, plain-HTTP
    * forward, TLS-terminated upstream leg), bound per destination port and
    * requesting command. The manager returns the resolved-address guard's
@@ -271,6 +306,13 @@ export interface HttpProxyServerOptions {
    */
   refuseOpaqueTunnels?: boolean
 
+  /** Asked about a CONNECT that turns out to carry no TLS. True closes it. */
+  refuseTunnel?: (
+    port: number,
+    host: string,
+    encodedCommand?: string,
+  ) => Promise<boolean>
+
   /**
    * When true, a request whose Host header (or, on the TLS-terminated path,
    * whose TLS server name or absolute-form authority) does not name the
@@ -295,7 +337,8 @@ export interface HttpProxyServerOptions {
    * `host_not_allowed` (the host allowlist), `misdirected` (a 421 from
    * requireHostMatch), `bad_request` (a request-target or request the
    * proxy cannot forward), `opaque_tunnel` (refuseOpaqueTunnels),
-   * `address_not_allowed` (a resolved-address refusal), and, for a
+   * `address_not_allowed` (a resolved-address refusal), `parent_refused`,
+   * `parent_unavailable` and `tunnel_required` (parentTunnel), and, for a
    * filterRequest deny, the decision's `mark` (`denied` when it has none).
    */
   denyHeader?: string
@@ -823,6 +866,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
               port,
               upstreamCA: options.tlsTerminateUpstreamCA,
               lookup,
+              parentTunnel: options.parentTunnel,
               stripResponseHeaders: options.stripResponseHeaders,
               requireHostMatch: options.requireHostMatch,
               maxHeaderSize: options.maxHeaderSize,
@@ -861,6 +905,10 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             reason: 'tunnel carries no TLS and cannot be inspected',
             encodedCommand: auth.encodedCommand,
           })
+          socket.destroy()
+          return
+        }
+        if (await options.refuseTunnel?.(port, hostname, auth.encodedCommand)) {
           socket.destroy()
           return
         }
@@ -913,7 +961,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
           upstream = await dialDirect(hostname, port, lookup)
         }
       } catch (err) {
-        logForDebugging(`CONNECT tunnel failed: ${(err as Error).message}`, {
+        logForDebugging(`CONNECT tunnel failed: ${describeError(err)}`, {
           level: 'error',
         })
         // If we already sent 200 (mitmCA sniff path), an HTTP status line now
@@ -952,7 +1000,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       socket.pipe(upstream)
 
       upstream.on('error', err => {
-        logForDebugging(`CONNECT tunnel failed: ${err.message}`, {
+        logForDebugging(`CONNECT tunnel failed: ${describeError(err)}`, {
           level: 'error',
         })
         socket.destroy()
@@ -1066,6 +1114,15 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       // Client may have disconnected while we awaited the filter; bail now
       // rather than dialing an upstream nobody will read from.
       if (req.socket.destroyed) return
+
+      if (options.parentTunnel) {
+        respondDenied(
+          res,
+          'only HTTPS, in a CONNECT tunnel, goes through the parent proxy',
+          markFor('tunnel_required'),
+        )
+        return
+      }
 
       // Same rule as the CONNECT handler: everything after the allow
       // decision keys off the canonical spelling. The URL parser has
@@ -1258,7 +1315,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       }
 
       const failUpstream = (err: Error) => {
-        logForDebugging(`Proxy request failed: ${err.message}`, {
+        logForDebugging(`Proxy request failed: ${describeError(err)}`, {
           level: 'error',
         })
         respondUpstreamError(res, err, options.denyHeader)
@@ -1284,9 +1341,12 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             // upstream reset mid-body after headers); pipe() does not
             // handle source errors.
             proxyRes.on('error', err => {
-              logForDebugging(`Upstream response error: ${err.message}`, {
-                level: 'error',
-              })
+              logForDebugging(
+                `Upstream response error: ${describeError(err)}`,
+                {
+                  level: 'error',
+                },
+              )
               res.destroy()
             })
             const outHeaders = stripHopByHop(proxyRes.headers)
@@ -1319,9 +1379,12 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             // upstream reset mid-body after headers); pipe() does not
             // handle source errors.
             proxyRes.on('error', err => {
-              logForDebugging(`Upstream response error: ${err.message}`, {
-                level: 'error',
-              })
+              logForDebugging(
+                `Upstream response error: ${describeError(err)}`,
+                {
+                  level: 'error',
+                },
+              )
               res.destroy()
             })
             const outHeaders = stripHopByHop(proxyRes.headers)
@@ -1364,9 +1427,12 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             // upstream reset mid-body after headers); pipe() does not
             // handle source errors.
             proxyRes.on('error', err => {
-              logForDebugging(`Upstream response error: ${err.message}`, {
-                level: 'error',
-              })
+              logForDebugging(
+                `Upstream response error: ${describeError(err)}`,
+                {
+                  level: 'error',
+                },
+              )
               res.destroy()
             })
             const outHeaders = stripHopByHop(proxyRes.headers)
