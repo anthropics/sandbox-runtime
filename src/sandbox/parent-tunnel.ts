@@ -167,39 +167,63 @@ export function holdWriteErrorUntilRead(tunnel: Socket): void {
   const write = tunnel._write.bind(tunnel)
   const destroy = tunnel.destroy.bind(tunnel)
   let held: Error | undefined
+  let pendingWrite: ((err?: Error | null) => void) | undefined
   let release: (() => void) | undefined
-  const hold = (err: Error, finish: () => void): void => {
+  const finishPendingWrite = (err?: Error | null): void => {
+    const done = pendingWrite
+    pendingWrite = undefined
+    done?.(err)
+  }
+  const hold = (err: Error): void => {
     if (held) return
     held = err
     release = () => {
       release = undefined
-      finish()
+      finishPendingWrite(err)
+      if (!tunnel.destroyed) destroy(err)
     }
     tunnel.prependOnceListener('end', release)
   }
   tunnel._writev = undefined
-  tunnel._write = (chunk, encoding, done) =>
+  tunnel._write = (chunk, encoding, done) => {
+    if (held) {
+      pendingWrite = done
+      return
+    }
+    let settled = false
+    const settle = (err?: Error | null): void => {
+      if (settled) return
+      settled = true
+      if (pendingWrite === settle) pendingWrite = undefined
+      done(err)
+    }
+    pendingWrite = settle
     write(chunk, encoding, err => {
-      if (!err || !tunnel.readable) done(err)
-      else hold(err, () => done(err))
+      if (settled) return
+      if (!err || !tunnel.readable) settle(err)
+      else hold(err)
     })
+  }
   tunnel.destroy = ((err?: Error) => {
     // Bun's plain-TCP drain and error paths call destroy(err) directly after
-    // invoking the write callback (or on native write errors), which would
-    // otherwise close the socket before its unread reply is delivered.
+    // invoking the write callback (or on native write errors while a write is
+    // still in flight), which would otherwise close the socket before its
+    // unread reply is delivered.
     if (
       err &&
       tunnel.readable &&
       (err === held || (err as NodeJS.ErrnoException).syscall === 'write')
     ) {
-      hold(err, () => destroy(err))
+      hold(err)
       return tunnel
     }
     if (release) {
       tunnel.off('end', release)
       release = undefined
     }
-    return destroy(err)
+    const result = destroy(err)
+    if (held) finishPendingWrite(err ?? held)
+    return result
   }) as Socket['destroy']
 }
 
