@@ -262,7 +262,7 @@ export function openConnectTunnel(opts: ConnectTunnelOptions): Promise<Socket> {
     isIP(bare) === 6 ? `[${bare}]:${destPort}` : `${bare}:${destPort}`
 
   return new Promise((resolve, reject) => {
-    const sock = opts.dial()
+    const sock = opts.dial().setNoDelay()
     let settled = false
 
     const fail = (err: Error) => {
@@ -624,7 +624,7 @@ export function dialDirect(
   timeoutMs = CONNECT_TIMEOUT_MS,
 ): Promise<Socket> {
   return new Promise((resolve, reject) => {
-    const s = netConnect({ port, host, lookup })
+    const s = netConnect({ port, host, lookup }).setNoDelay()
     let settled = false
     const done = (err?: Error) => {
       if (settled) return

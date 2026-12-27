@@ -124,7 +124,7 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
     }
     const upstream = backendSocketPath
       ? connect(backendSocketPath)
-      : connect(backendTcpPort!, '127.0.0.1')
+      : connect(backendTcpPort!, '127.0.0.1').setNoDelay()
     let answered = false
     upstream.once('data', () => {
       answered = true
@@ -162,6 +162,7 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
   }
 
   const server = createServer(client => {
+    client.setNoDelay()
     openSockets.add(client)
     client.once('close', () => openSockets.delete(client))
     client.on('error', err =>
