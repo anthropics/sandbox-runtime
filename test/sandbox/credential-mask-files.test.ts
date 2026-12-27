@@ -392,18 +392,63 @@ describe('buildMaskedFileBinds', () => {
     store.dispose()
   })
 
-  test('skips a masked entry that resolves to a directory', () => {
-    const reg = new SentinelRegistry()
-    const store = new MaskedFileStore()
-    const { binds } = buildMaskedFileBinds(
-      [{ path: SUBDIR, mode: 'mask' }],
-      [],
-      reg,
-      store,
-    )
-    expect(binds).toHaveLength(0)
-    expect(reg.size).toBe(0)
-    store.dispose()
+  describe('directory entry (onExtractNoMatch)', () => {
+    // Masking has no meaning for a directory, and unlike a missing
+    // file the directory stays readable inside the sandbox — so it
+    // routes through onExtractNoMatch, never a silent skip.
+    test('default → "warn": skipped with a loud stderr warning', () => {
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      const reg = new SentinelRegistry()
+      const store = new MaskedFileStore()
+      const { binds, degradeToDenyPaths } = buildMaskedFileBinds(
+        [{ path: SUBDIR, mode: 'mask' }],
+        [],
+        reg,
+        store,
+      )
+      expect(binds).toHaveLength(0)
+      expect(degradeToDenyPaths).toHaveLength(0)
+      expect(reg.size).toBe(0)
+      expect(warnSpy).toHaveBeenCalledTimes(1)
+      const msg = warnSpy.mock.calls[0]![0] as string
+      expect(msg).toContain('UNPROTECTED')
+      expect(msg).toContain('directory')
+      expect(msg).toContain(SUBDIR)
+      warnSpy.mockRestore()
+      store.dispose()
+    })
+
+    test('"deny": entry degrades to read-deny (fail-closed)', () => {
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      const reg = new SentinelRegistry()
+      const store = new MaskedFileStore()
+      const { binds, degradeToDenyPaths } = buildMaskedFileBinds(
+        [{ path: SUBDIR, mode: 'mask', onExtractNoMatch: 'deny' }],
+        [],
+        reg,
+        store,
+      )
+      expect(binds).toHaveLength(0)
+      expect(degradeToDenyPaths).toEqual([realpathSync(SUBDIR)])
+      expect(reg.size).toBe(0)
+      expect(warnSpy).not.toHaveBeenCalled()
+      warnSpy.mockRestore()
+      store.dispose()
+    })
+
+    test('"error": throws with a clear message', () => {
+      const reg = new SentinelRegistry()
+      const store = new MaskedFileStore()
+      expect(() =>
+        buildMaskedFileBinds(
+          [{ path: SUBDIR, mode: 'mask', onExtractNoMatch: 'error' }],
+          [],
+          reg,
+          store,
+        ),
+      ).toThrow(/directory.*onExtractNoMatch: "error"/)
+      store.dispose()
+    })
   })
 
   describe('non-UTF-8 content (onExtractNoMatch)', () => {

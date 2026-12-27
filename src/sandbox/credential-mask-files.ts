@@ -174,10 +174,16 @@ export interface MaskedFileBuildResult {
  * through the same `onExtractNoMatch` policy — never a silent skip
  * that leaves the credential readable.
  *
- * Entries whose path does not exist, is unreadable, or resolves to a
- * directory are skipped with a debug log — same posture as a masked env
- * var that's unset on the host: nothing to protect, and surfacing a hard
- * error would make a portable config brittle across machines.
+ * An entry that resolves to a directory cannot be masked either —
+ * whole-file masking has no meaning for a directory, and unlike a
+ * missing file the directory (and everything in it) stays readable
+ * inside the sandbox — so it routes through the same
+ * `onExtractNoMatch` policy: never a silent skip.
+ *
+ * Entries whose path does not exist or is unreadable are skipped with
+ * a debug log — same posture as a masked env var that's unset on the
+ * host: nothing to protect, and surfacing a hard error would make a
+ * portable config brittle across machines.
  *
  * The directory check is the authoritative one (the schema only catches a
  * trailing slash); whole-file masking has no meaning for a directory.
@@ -225,7 +231,7 @@ export function buildMaskedFileBinds(
       // operator fixes the config — never a silent pass-through.
       const msg =
         `[sandbox-runtime] WARNING: credentials.files entry ` +
-        `"${f.path}" has ${cause} in the file. The file is left ` +
+        `"${f.path}" has ${cause}. It is left ` +
         `UNPROTECTED (readable as-is inside the sandbox). Fix the ` +
         `config, set onExtractNoMatch to "deny" or "error", or remove ` +
         `the entry.`
@@ -235,31 +241,40 @@ export function buildMaskedFileBinds(
 
     let content: string
     let nonUtf8 = false
+    let isDirectory = false
     try {
       const stat = fs.statSync(realPath)
       if (stat.isDirectory()) {
-        logForDebugging(
-          `[credential-mask] Skipping masked file entry that resolves to ` +
-            `a directory: ${f.path} — use mode "deny" for directories.`,
-          { level: 'warn' },
-        )
-        continue
-      }
-      // Read as bytes first: a utf8 read silently maps invalid sequences
-      // to U+FFFD, so the sentinel would round-trip to corrupted bytes at
-      // the proxy. Masking (whole-file or extract) is for text credential
-      // files; reject binary.
-      const raw = fs.readFileSync(realPath)
-      content = raw.toString('utf8')
-      if (Buffer.byteLength(content, 'utf8') !== raw.length) {
-        // Handled after the try: the "error" policy throws, and the
-        // catch below would swallow it as an unreadable file.
-        nonUtf8 = true
+        // Handled after the try, like nonUtf8 below: the "error"
+        // policy throws, and the catch would swallow it as an
+        // unreadable file. A directory stays readable inside the
+        // sandbox, so this must not skip silently.
+        isDirectory = true
+        content = ''
+      } else {
+        // Read as bytes first: a utf8 read silently maps invalid
+        // sequences to U+FFFD, so the sentinel would round-trip to
+        // corrupted bytes at the proxy. Masking (whole-file or
+        // extract) is for text credential files; reject binary.
+        const raw = fs.readFileSync(realPath)
+        content = raw.toString('utf8')
+        if (Buffer.byteLength(content, 'utf8') !== raw.length) {
+          // Handled after the try: the "error" policy throws, and the
+          // catch below would swallow it as an unreadable file.
+          nonUtf8 = true
+        }
       }
     } catch (err) {
       logForDebugging(
         `[credential-mask] Skipping masked file (unreadable on host): ` +
           `${f.path} — ${(err as Error).message}`,
+      )
+      continue
+    }
+    if (isDirectory) {
+      maskingCannotApply(
+        'a path that resolves to a directory (mask mode is for ' +
+          'files — use mode "deny" for directories)',
       )
       continue
     }
