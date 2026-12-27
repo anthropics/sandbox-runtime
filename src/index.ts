@@ -50,6 +50,27 @@ export type {
   MutateForwardedHeaders,
 } from './sandbox/request-filter.js'
 
+// Network rules on requests
+export {
+  hasNetworkRules,
+  hostOfRulePath,
+  isForWholeHost,
+  judgeConnection,
+  mustBeRead,
+  refusalOfRequest,
+  rulesOnHost,
+  verdictOnRequest,
+  type HostRule,
+  type HostRules,
+  type NetworkGrant,
+  type NetworkRestriction,
+  type NetworkRuleLists,
+  type NetworkRules,
+  type RuleCallbacks,
+  type RuleQuestion,
+  type RuleVerdict,
+} from './sandbox/network-rules.js'
+
 // Platform-specific utilities
 export type { SandboxViolationEvent } from './sandbox/macos-sandbox-utils.js'
 export {

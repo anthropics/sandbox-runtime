@@ -13,33 +13,37 @@ permissions:
 # certificate and of its public key.
 jobs:
   integration-tests:
-    name: Tests (${{ matrix.os }} / ${{ matrix.arch }})
+    name: Tests (${{ matrix.os }} / ${{ matrix.arch }}${{ matrix.part && format(' / {0}', matrix.part) || '' }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
 
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: x86-64
-            runner: ubuntu-24.04
-            os: linux
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-            os: linux
+          # Linux and Windows run in parts, side by side.
+          - { os: linux, arch: x86-64, runner: ubuntu-24.04, part: packaged-bwrap }
+          - { os: linux, arch: x86-64, runner: ubuntu-24.04, part: other-bwraps }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm, part: packaged-bwrap }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm, part: other-bwraps }
           - arch: x86-64
             runner: macos-15-large
             os: macos
+            ripgrep-target: x86_64-apple-darwin
+            ripgrep-sha256: aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa
           - arch: arm64
             runner: macos-15
             os: macos
-          # Windows legs build srt-win, run the Rust smoke scripts,
-          # then the TS integration suite (test/sandbox/winsrt.test.ts).
-          - arch: x86-64
-            runner: windows-latest
-            os: windows
-          - arch: arm64
-            runner: windows-11-arm
-            os: windows
+            ripgrep-target: aarch64-apple-darwin
+            ripgrep-sha256: 5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1
+          # Each part builds srt-win. The smoke scripts and the TS suites
+          # install and uninstall it themselves.
+          - { os: windows, arch: x86-64, runner: windows-latest, part: rust-and-exec }
+          - { os: windows, arch: x86-64, runner: windows-latest, part: smoke }
+          - { os: windows, arch: x86-64, runner: windows-latest, part: ts }
+          - { os: windows, arch: arm64, runner: windows-11-arm, part: rust-and-exec }
+          - { os: windows, arch: arm64, runner: windows-11-arm, part: smoke }
+          - { os: windows, arch: arm64, runner: windows-11-arm, part: ts }
 
     steps:
       - name: Drop the listed CA certificates from the trust store
@@ -266,70 +270,88 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: vendor/srt-win-src
+          prefix-key: v1-rust
+          # The part that compiles the most.
+          save-if: ${{ matrix.part == 'rust-and-exec' }}
 
       - name: Build srt-win (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
           # pwsh does NOT fail the step on a native command's non-zero
-          # exit by default — without this, `cargo test` failing would
-          # be masked by `cargo clippy` exiting 0 on the next line.
+          # exit by default — without this, a failing `cargo` would be
+          # masked by the next line exiting 0.
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo build  --release --locked --manifest-path vendor/srt-win-src/Cargo.toml
+          # Windows PowerShell scans every installed module, for 20s or more,
+          # until a process outlives its scan by 13s and saves what it found.
+          $warmUp = powershell -NoProfile -Command 'Get-Command no-such-command -ErrorAction Ignore; Start-Sleep 20' &
+          # Test-only binary with the smoke hooks, copied aside before the
+          # default-feature srt-win.exe takes its place.
+          cargo build --release --locked --manifest-path vendor/srt-win-src/Cargo.toml --features test-hooks
+          New-Item -ItemType Directory -Force vendor/srt-win-src/target/test-hooks/release | Out-Null
+          Copy-Item vendor/srt-win-src/target/release/srt-win.exe vendor/srt-win-src/target/test-hooks/release/
+          cargo build --release --locked --manifest-path vendor/srt-win-src/Cargo.toml
+          $warmUp | Wait-Job
+          Get-Item $env:PSModuleAnalysisCachePath | Format-List Length, LastWriteTime
+
+      - name: Test and lint srt-win (Windows)
+        if: matrix.part == 'rust-and-exec'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test   --release --locked --manifest-path vendor/srt-win-src/Cargo.toml
           cargo clippy --release --locked --manifest-path vendor/srt-win-src/Cargo.toml --all-targets -- -D warnings
-          # Test-only binary with the smoke hooks; its own target dir so
-          # it never replaces the default-feature srt-win.exe.
-          cargo build  --release --locked --manifest-path vendor/srt-win-src/Cargo.toml --features test-hooks --target-dir vendor/srt-win-src/target/test-hooks
-          cargo clippy --release --locked --manifest-path vendor/srt-win-src/Cargo.toml --features test-hooks --target-dir vendor/srt-win-src/target/test-hooks --all-targets -- -D warnings
+          cargo clippy --release --locked --manifest-path vendor/srt-win-src/Cargo.toml --features test-hooks --all-targets -- -D warnings
 
+      # In every part: the first logon of a sandbox user on a machine takes up
+      # to 25s, and this is the one script that puts no limit on it.
       - name: Smoke-test srt-win install lifecycle (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
         run: pwsh vendor/srt-win-src/ci/smoke.ps1 vendor\srt-win-src\target\release\srt-win.exe
 
       - name: Smoke-test srt-win exec (Windows)
-        if: matrix.os == 'windows'
+        if: matrix.part == 'rust-and-exec'
         shell: pwsh
         run: pwsh vendor/srt-win-src/ci/smoke-exec.ps1 vendor\srt-win-src\target\release\srt-win.exe
 
       - name: Smoke-test srt-win additive-ACE lifecycle (Windows)
-        if: matrix.os == 'windows'
+        if: matrix.part == 'smoke'
         shell: pwsh
         run: pwsh vendor/srt-win-src/ci/smoke-aces.ps1 vendor\srt-win-src\target\release\srt-win.exe
 
       - name: Smoke-test srt-win kill-chain invariant (Windows)
-        if: matrix.os == 'windows'
+        if: matrix.part == 'smoke'
         shell: pwsh
         run: pwsh vendor/srt-win-src/ci/smoke-kill.ps1 vendor\srt-win-src\target\release\srt-win.exe
 
       - name: Smoke-test srt-win ambient write-deny lifecycle (Windows)
-        if: matrix.os == 'windows'
+        if: matrix.part == 'smoke'
         shell: pwsh
         run: pwsh vendor/srt-win-src/ci/smoke-ambient.ps1 vendor\srt-win-src\target\release\srt-win.exe
 
       - name: srt-win machine-store smoke (Windows)
-        if: matrix.os == 'windows'
+        if: matrix.part == 'smoke'
         shell: pwsh
         run: pwsh vendor/srt-win-src/ci/smoke-machine-store.ps1 vendor\srt-win-src\target\release\srt-win.exe
 
-      # Before the TS suite, with the other smokes: this is the child
-      # token and the kept write grants the library uses by default.
+      # The child token and the kept write grants the library uses by default.
       - name: Smoke-test srt-win write-restricted token (Windows)
-        if: matrix.os == 'windows'
+        if: matrix.part == 'smoke'
         shell: pwsh
         run: pwsh vendor/srt-win-src/ci/smoke-write-restricted.ps1 vendor\srt-win-src\target\release\srt-win.exe vendor\srt-win-src\target\test-hooks\release\srt-win.exe
 
       # On a made-up profile tree, never the runner's own: only the
       # test-hooks build can be pointed at one.
       - name: Smoke-test srt-win profile read grant (Windows)
-        if: matrix.os == 'windows'
+        if: matrix.part == 'smoke'
         shell: pwsh
         run: pwsh vendor/srt-win-src/ci/smoke-profile-read.ps1 vendor\srt-win-src\target\release\srt-win.exe vendor\srt-win-src\target\test-hooks\release\srt-win.exe
 
       - name: TS integration tests (Windows)
-        if: matrix.os == 'windows'
+        if: matrix.part == 'ts'
         shell: pwsh
         env:
           # Husky's prepare hook chokes on Windows runners; skip it.
@@ -367,7 +389,7 @@ jobs:
       # Diagnostic only: why the MXC BaseContainer tier is or isn't available
       # on this runner. Never fails the job.
       - name: MXC host diagnostics (Windows)
-        if: ${{ !cancelled() && matrix.os == 'windows' }}
+        if: ${{ !cancelled() && matrix.part == 'ts' }}
         continue-on-error: true
         shell: pwsh
         env:
@@ -417,23 +439,32 @@ jobs:
           echo "Testing bwrap namespace creation..."
           bwrap --unshare-pid --unshare-user --cap-drop ALL --ro-bind / / --proc /proc true
 
-      - name: Install system dependencies (macOS)
+      # Not from Homebrew: it has stopped building bottles for Intel, and
+      # compiles LLVM and Rust for hours instead. zsh comes with macOS.
+      - name: Install ripgrep (macOS)
         if: matrix.os == 'macos'
+        working-directory: ${{ runner.temp }}
         run: |
-          brew install ripgrep zsh
+          version=16.0.0
+          name=ripgrep-$version-${{ matrix.ripgrep-target }}
+          curl -fsSLO --max-time 60 --retry 3 --retry-all-errors "https://github.com/BurntSushi/ripgrep/releases/download/$version/$name.tar.gz"
+          echo "${{ matrix.ripgrep-sha256 }}  $name.tar.gz" | shasum -a 256 -c
+          tar -xzf "$name.tar.gz"
+          "./$name/rg" --version
+          echo "$PWD/$name" >> "$GITHUB_PATH"
 
       - name: Install Node dependencies
         if: matrix.os != 'windows'
         run: npm install
 
       - name: Lint (ESLint)
-        if: matrix.os == 'linux' && matrix.arch == 'x86-64'
+        if: matrix.part == 'packaged-bwrap' && matrix.arch == 'x86-64'
         run: npx eslint .
 
       # `npm run build` compiles src only. This is the one step that checks
       # the types of test/, which bun strips at runtime.
       - name: Typecheck
-        if: matrix.os != 'windows'
+        if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
         run: npm run typecheck
 
       - name: Build seccomp binaries (Linux)
@@ -449,7 +480,7 @@ jobs:
         run: npm run build
 
       - name: Run tests
-        if: matrix.os != 'windows'
+        if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
         run: npm test
 
       # bubblewrap 0.12 refuses a mount on a symlink destination, which the
@@ -458,7 +489,7 @@ jobs:
       # user's machine. Pinned by commit, not by the v0.12.0 tag, which the
       # upstream repository can move.
       - name: Build bubblewrap 0.12.0 (Linux)
-        if: matrix.os == 'linux'
+        if: matrix.part == 'other-bwraps'
         run: |
           sudo apt-get update
           sudo apt-get install -y -qq meson ninja-build libcap-dev pkg-config
@@ -471,7 +502,7 @@ jobs:
           "$RUNNER_TEMP/bwrap-0.12/bin/bwrap" --version
 
       - name: Run tests against bubblewrap 0.12.0 (Linux)
-        if: matrix.os == 'linux'
+        if: matrix.part == 'other-bwraps'
         run: PATH="$RUNNER_TEMP/bwrap-0.12/bin:$PATH" npm test
 
       # RHEL 8 and 9 ship bubblewrap 0.4.0 and 0.4.1, the oldest versions in
@@ -484,7 +515,7 @@ jobs:
       # machine. Autotools, not meson, which that release predates. Pinned by
       # commit, not by the v0.4.1 tag, which the upstream repository can move.
       - name: Build bubblewrap 0.4.1 (Linux)
-        if: matrix.os == 'linux'
+        if: matrix.part == 'other-bwraps'
         run: |
           sudo apt-get update
           sudo apt-get install -y -qq autoconf automake libtool libcap-dev pkg-config
@@ -498,7 +529,7 @@ jobs:
           "$RUNNER_TEMP/bwrap-0.4/bin/bwrap" --version
 
       - name: Run the mount-plan suites against bubblewrap 0.4.1 (Linux)
-        if: matrix.os == 'linux'
+        if: matrix.part == 'other-bwraps'
         run: |
           PATH="$RUNNER_TEMP/bwrap-0.4/bin:$PATH" bun test \
             test/sandbox/linux-one-mount-per-destination.test.ts \
@@ -512,14 +543,37 @@ jobs:
             test/sandbox/stale-mount-point.test.ts
 
       - name: Run Node.js fallback tests
-        if: matrix.os != 'windows'
+        if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
         run: node test/utils/which-node-test.mjs
+
+      # srt-proxy's --parent-proxy needs Bun 1.4.4 (docs/srt-proxy.md), so its
+      # tests skip themselves in the runs above. The rest stays on 1.4.2,
+      # whose plain-HTTP listener hands the proxy request targets that 1.4.4
+      # refuses itself. These steps come last, since the second Bun replaces
+      # the first.
+      - name: Setup Bun 1.4.4
+        if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Run the --parent-proxy tests on Bun 1.4.4
+        if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
+        run: |
+          test "$(bun --version)" = 1.4.4
+          bun test test/proxy-cli-parent.test.ts
+
+      - name: Run the --parent-proxy tests against the Node build
+        if: matrix.os == 'macos' || matrix.part == 'packaged-bwrap'
+        run: |
+          npm run build:srt-proxy-node
+          SRT_TEST_PROXY="node dist/srt-proxy.mjs" bun test test/proxy-cli-parent.test.ts
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: test-results-${{ matrix.os }}-${{ matrix.arch }}
+          name: test-results-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.part || 'all' }}
           path: |
             test-results/
             *.log
@@ -543,7 +597,8 @@ jobs:
       # below has a store of its own, and its Node its own list.
       NODE_OPTIONS: --use-openssl-ca
     steps:
-      - name: Drop the listed CA certificates from the trust store
+      - &drop-certificates
+        name: Drop the listed CA certificates from the trust store
         timeout-minutes: 5
         env:
           LISTED: |
@@ -721,3 +776,31 @@ jobs:
               echo "== as uid 0 without CAP_SYS_ADMIN"
               capsh --drop=cap_sys_admin -- -c "bun test test/docker-weak-sandbox.test.ts"
             '
+
+  # The required checks of the legs that run in parts. always(): a skipped
+  # check counts as passed. The parts are read one by one, since `needs` sees
+  # only those of the latest re-run.
+  all-parts:
+    name: Tests (${{ matrix.os }} / ${{ matrix.arch }})
+    needs: integration-tests
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows]
+        arch: [x86-64, arm64]
+    steps:
+      - *drop-certificates
+      - name: Check that every part passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEG: Tests (${{ matrix.os }} / ${{ matrix.arch }} /
+        run: |
+          parts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | startswith(env.LEG)) | "\(.conclusion) \(.name)"')
+          echo "$parts"
+          ! grep -qv '^success ' <<< "$parts"

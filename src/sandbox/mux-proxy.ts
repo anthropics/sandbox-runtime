@@ -44,6 +44,11 @@ export interface MuxProxyOptions {
    * platforms (unix socket needs no port).
    */
   httpBackendPortRange?: readonly [number, number]
+  /**
+   * Have the HTTP backend listen on TCP. For when commands can write anywhere
+   * and so could put another socket in the place of the backend's.
+   */
+  httpBackendOnTcp?: boolean
 }
 
 export interface MuxProxyServer {
@@ -96,7 +101,7 @@ function unixSocketPath(): string {
 export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
   const firstByteTimeoutMs =
     opts.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS
-  const isWindows = getPlatform() === 'windows'
+  const listensOnTcp = getPlatform() === 'windows' || opts.httpBackendOnTcp
 
   // Where the HTTP backend listens. Exactly one of these is set after
   // listenHttpBackend() resolves.
@@ -194,7 +199,7 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
       return addr && typeof addr === 'object' ? addr.port : undefined
     },
     async listenHttpBackend(): Promise<number | undefined> {
-      if (!isWindows) {
+      if (!listensOnTcp) {
         const path = unixSocketPath()
         // A prior process with the same PID may have crashed without
         // unlinking; clear any stale file so listen() doesn't EADDRINUSE.

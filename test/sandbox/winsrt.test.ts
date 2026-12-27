@@ -108,8 +108,8 @@ import type { SeclogonDisabledError } from '../../src/sandbox/windows-sandbox-ut
  * dedicated test sublayer; afterAll uninstalls.
  *
  * Real end-to-end (the actual fence) is also covered by
- * `vendor/srt-win-src/ci/smoke-exec.ps1` which runs before this file
- * in CI; this suite proves the TS layer wires correctly on top.
+ * `vendor/srt-win-src/ci/smoke-exec.ps1`; this suite proves the TS
+ * layer wires correctly on top.
  */
 
 // Dedicated test sublayer (distinct from smoke.ps1's b2e8a6c4-… and
@@ -4707,7 +4707,7 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
   }, 60_000)
 
   it('installWindowsSandbox round-trips user + wfp under a fresh sublayer', () => {
-    // The runner is admin (precondition asserted by smoke-exec.ps1),
+    // The runner is admin,
     // so srt-win install runs without a UAC prompt and `cancelled`
     // is never set.
     const sl = '8d2f1e91-4b3c-5a6e-af9d-2e3f4a5b6c7d'

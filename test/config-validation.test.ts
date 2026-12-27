@@ -2350,6 +2350,16 @@ describe('Config Validation', () => {
     })
   })
 
+  test('network.allowLocalPorts takes port numbers alone', () => {
+    const parse = (allowLocalPorts: unknown) =>
+      NetworkConfigSchema.shape.allowLocalPorts.safeParse(allowLocalPorts)
+        .success
+    expect(parse([1, 65535])).toBe(true)
+    for (const bad of [[0], [65536], [1.5], ['*'], 80]) {
+      expect(parse(bad)).toBe(false)
+    }
+  })
+
   describe('network.allowLocalBinding', () => {
     const parse = (network: Record<string, unknown>) =>
       SandboxRuntimeConfigSchema.safeParse({

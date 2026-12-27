@@ -196,7 +196,7 @@ const MAX_MISSING_NAMES_PASSED = 40
  * removes access, and the mask must land on the inode that writes through
  * the symlink actually reach.
  */
-function resolveSymlinkedDenyPath(
+export function resolveSymlinkedDenyPath(
   targetPath: string,
   alsoDenied?: string[],
 ): string | null {
@@ -2870,12 +2870,14 @@ async function generateFilesystemArgs(
     const configuredDenyPaths = writeConfig.denyWithinAllow || []
     const denyPaths = [
       ...configuredDenyPaths,
-      ...(await linuxGetMandatoryDenyPaths(
-        ripgrepConfig,
-        mandatoryDenySearchDepth,
-        allowGitConfig,
-        abortSignal,
-      )),
+      ...(writeConfig.allowByDefault
+        ? []
+        : await linuxGetMandatoryDenyPaths(
+            ripgrepConfig,
+            mandatoryDenySearchDepth,
+            allowGitConfig,
+            abortSignal,
+          )),
     ]
     // INVARIANT: one plan, one working directory. A relative entry is resolved
     // against it on both sides of the await above, the only one here.
@@ -4012,7 +4014,7 @@ export async function wrapCommandWithSandboxLinux(
           1080, // Internal SOCKS listener port
           caCertPath,
           proxyAuthToken,
-          writeConfig === undefined,
+          writeConfig === undefined || writeConfig.allowByDefault,
           attributionKey,
         )
         bwrapArgs.push(
