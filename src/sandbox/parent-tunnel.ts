@@ -163,13 +163,68 @@ function holdWritesUntilDrained(socket: Duplex, carrier: Duplex): void {
  * A failed write closes a socket with its input unread. That would lose the
  * answer of an upstream that refuses an upload and hangs up.
  */
-function holdWriteErrorUntilRead(tunnel: Socket): void {
+export function holdWriteErrorUntilRead(tunnel: Socket): void {
   const write = tunnel._write.bind(tunnel)
-  tunnel._write = (chunk, encoding, done) =>
+  const destroy = tunnel.destroy.bind(tunnel)
+  let held: Error | undefined
+  let pendingWrite: ((err?: Error | null) => void) | undefined
+  let release: (() => void) | undefined
+  const finishPendingWrite = (err?: Error | null): void => {
+    const done = pendingWrite
+    pendingWrite = undefined
+    done?.(err)
+  }
+  const hold = (err: Error): void => {
+    if (held) return
+    held = err
+    release = () => {
+      release = undefined
+      finishPendingWrite(err)
+      if (!tunnel.destroyed) destroy(err)
+    }
+    tunnel.prependOnceListener('end', release)
+  }
+  tunnel._writev = undefined
+  tunnel._write = (chunk, encoding, done) => {
+    if (held) {
+      pendingWrite = done
+      return
+    }
+    let settled = false
+    const settle = (err?: Error | null): void => {
+      if (settled) return
+      settled = true
+      if (pendingWrite === settle) pendingWrite = undefined
+      done(err)
+    }
+    pendingWrite = settle
     write(chunk, encoding, err => {
-      if (!err || !tunnel.readable) done(err)
-      else tunnel.prependOnceListener('end', () => done(err))
+      if (settled) return
+      if (!err || !tunnel.readable) settle(err)
+      else hold(err)
     })
+  }
+  tunnel.destroy = ((err?: Error) => {
+    // Bun's plain-TCP drain and error paths call destroy(err) directly after
+    // invoking the write callback (or on native write errors while a write is
+    // still in flight), which would otherwise close the socket before its
+    // unread reply is delivered.
+    if (
+      err &&
+      tunnel.readable &&
+      (err === held || (err as NodeJS.ErrnoException).syscall === 'write')
+    ) {
+      hold(err)
+      return tunnel
+    }
+    if (release) {
+      tunnel.off('end', release)
+      release = undefined
+    }
+    const result = destroy(err)
+    if (held) finishPendingWrite(err ?? held)
+    return result
+  }) as Socket['destroy']
 }
 
 /** Network failures, as opposed to those of TLS, which a VPN wouldn't fix. */
