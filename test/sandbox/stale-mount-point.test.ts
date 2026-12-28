@@ -13,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -158,7 +158,7 @@ describe.if(isLinux)('A file at a write-deny path', () => {
       writeFileSync(
         script,
         [
-          `import { spawnSync } from 'node:child_process'`,
+          `import { spawn, spawnSync } from 'node:child_process'`,
           `import { wrapCommandWithSandboxLinux } from ${JSON.stringify(
             join(import.meta.dir, '../../src/sandbox/linux-sandbox-utils.ts'),
           )}`,
@@ -188,6 +188,320 @@ describe.if(isLinux)('A file at a write-deny path', () => {
       cleanupBwrapMountPoints()
       expect(lstatSync(LOCK).size).toBe(0)
     },
+  )
+
+  async function waitForFile(p: string): Promise<void> {
+    const deadline = Date.now() + 10000
+    while (!existsSync(p)) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for ${p}`)
+      }
+      await new Promise(r => setTimeout(r, 20))
+    }
+  }
+
+  it.if(BWRAP_CAN_NAMESPACE).each([
+    ['normal cleanup', 'normal'],
+    ['forced cleanup', 'force'],
+    ['process exit cleanup', 'exit'],
+  ] as const)(
+    'keeps another process’s file deny intact across %s and removes the placeholder once both finish',
+    async (_label, mode) => {
+      const modulePath = join(
+        import.meta.dir,
+        '../../src/sandbox/linux-sandbox-utils.ts',
+      )
+      const gateA = join(BASE, `gate-a-${mode}`)
+      const stopA = join(BASE, `stop-a-${mode}`)
+      const doneA = join(BASE, `done-a-${mode}`)
+      const gateB = join(BASE, `gate-b-${mode}`)
+      const stopB = join(BASE, `stop-b-${mode}`)
+
+      const cleanupLine =
+        mode === 'exit'
+          ? ''
+          : `cleanupBwrapMountPoints(${mode === 'force' ? '{ force: true }' : ''})`
+
+      const scriptA = join(BASE, `proc-a-${mode}.ts`)
+      writeFileSync(
+        scriptA,
+        [
+          `import { spawnSync } from 'node:child_process'`,
+          `import { writeFileSync } from 'node:fs'`,
+          `import { wrapCommandWithSandboxLinux, cleanupBwrapMountPoints } from ${JSON.stringify(modulePath)}`,
+          `const command = await wrapCommandWithSandboxLinux({`,
+          `  command: ${JSON.stringify(`echo ready > ${gateA}; until [ -e ${stopA} ]; do sleep 0.02; done`)},`,
+          `  needsNetworkRestriction: false,`,
+          `  readConfig: { denyOnly: [] },`,
+          `  writeConfig: { allowOnly: [${JSON.stringify(AREA)}, ${JSON.stringify(BASE)}], denyWithinAllow: [${JSON.stringify(LOCK)}] },`,
+          `})`,
+          `const r = spawnSync(command, { shell: true, timeout: 15000 })`,
+          `if (r.status !== 0) process.exit(3)`,
+          cleanupLine,
+          `writeFileSync(${JSON.stringify(doneA)}, '')`,
+        ].join('\n'),
+      )
+
+      const scriptB = join(BASE, `proc-b-${mode}.ts`)
+      writeFileSync(
+        scriptB,
+        [
+          `import { spawnSync } from 'node:child_process'`,
+          `import { wrapCommandWithSandboxLinux, cleanupBwrapMountPoints } from ${JSON.stringify(modulePath)}`,
+          `const command = await wrapCommandWithSandboxLinux({`,
+          `  command: ${JSON.stringify(`echo ready > ${gateB}; until [ -e ${stopB} ]; do sleep 0.02; done; ${WRITE()}`)},`,
+          `  needsNetworkRestriction: false,`,
+          `  readConfig: { denyOnly: [] },`,
+          `  writeConfig: { allowOnly: [${JSON.stringify(AREA)}, ${JSON.stringify(BASE)}], denyWithinAllow: [${JSON.stringify(LOCK)}] },`,
+          `})`,
+          `const r = spawnSync(command, { shell: true, encoding: 'utf8', timeout: 15000 })`,
+          `process.stdout.write(r.stdout + r.stderr)`,
+          `cleanupBwrapMountPoints()`,
+          `process.exit(r.status ?? 1)`,
+        ].join('\n'),
+      )
+
+      const procA = spawn(process.execPath, [scriptA], {
+        env: { ...process.env, TMPDIR: BASE },
+      })
+      const exitA = new Promise<number | null>(resolve =>
+        procA.on('exit', code => resolve(code)),
+      )
+      let procB: ReturnType<typeof spawn> | undefined
+
+      try {
+        await waitForFile(gateA)
+        expect(existsSync(LOCK)).toBe(true)
+
+        procB = spawn(process.execPath, [scriptB], {
+          env: { ...process.env, TMPDIR: BASE },
+        })
+        let outB = ''
+        procB.stdout?.on('data', chunk => {
+          outB += String(chunk)
+        })
+        procB.stderr?.on('data', chunk => {
+          outB += String(chunk)
+        })
+        const exitB = new Promise<number | null>(resolve =>
+          procB!.on('exit', code => resolve(code)),
+        )
+
+        await waitForFile(gateB)
+        writeFileSync(stopA, '')
+        await waitForFile(doneA)
+        expect(await exitA).toBe(0)
+
+        // Process A has cleaned up and exited, but Process B is still running.
+        expect(existsSync(LOCK)).toBe(true)
+
+        writeFileSync(stopB, '')
+        expect(await exitB).toBe(0)
+        expect(outB).toContain(BOOTED)
+        expect(outB).toMatch(/rc=[1-9]/)
+        expect(existsSync(LOCK)).toBe(false)
+      } finally {
+        if (procA.exitCode === null && procA.signalCode === null) procA.kill()
+        if (procB && procB.exitCode === null && procB.signalCode === null) {
+          procB.kill()
+        }
+      }
+    },
+    20000,
+  )
+
+  it.if(BWRAP_CAN_NAMESPACE)(
+    'keeps another process’s file deny intact when both processes plan before either spawns bwrap',
+    async () => {
+      const modulePath = join(
+        import.meta.dir,
+        '../../src/sandbox/linux-sandbox-utils.ts',
+      )
+      const plannedB = join(BASE, 'sim-planned-b')
+      const startB = join(BASE, 'sim-start-b')
+      const doneA = join(BASE, 'sim-done-a')
+
+      const scriptA = join(BASE, 'sim-proc-a.ts')
+      writeFileSync(
+        scriptA,
+        [
+          `import { spawnSync } from 'node:child_process'`,
+          `import { existsSync, writeFileSync } from 'node:fs'`,
+          `import { wrapCommandWithSandboxLinux, cleanupBwrapMountPoints } from ${JSON.stringify(modulePath)}`,
+          `const command = await wrapCommandWithSandboxLinux({`,
+          `  command: 'true',`,
+          `  needsNetworkRestriction: false,`,
+          `  readConfig: { denyOnly: [] },`,
+          `  writeConfig: { allowOnly: [${JSON.stringify(AREA)}], denyWithinAllow: [${JSON.stringify(LOCK)}] },`,
+          `})`,
+          `while (!existsSync(${JSON.stringify(plannedB)})) await new Promise(r => setTimeout(r, 20))`,
+          `const r = spawnSync(command, { shell: true, timeout: 15000 })`,
+          `if (r.status !== 0) process.exit(3)`,
+          `cleanupBwrapMountPoints()`,
+          `writeFileSync(${JSON.stringify(doneA)}, '')`,
+        ].join('\n'),
+      )
+
+      const scriptB = join(BASE, 'sim-proc-b.ts')
+      writeFileSync(
+        scriptB,
+        [
+          `import { spawnSync } from 'node:child_process'`,
+          `import { existsSync, writeFileSync } from 'node:fs'`,
+          `import { wrapCommandWithSandboxLinux, cleanupBwrapMountPoints } from ${JSON.stringify(modulePath)}`,
+          `const command = await wrapCommandWithSandboxLinux({`,
+          `  command: ${JSON.stringify(WRITE())},`,
+          `  needsNetworkRestriction: false,`,
+          `  readConfig: { denyOnly: [] },`,
+          `  writeConfig: { allowOnly: [${JSON.stringify(AREA)}], denyWithinAllow: [${JSON.stringify(LOCK)}] },`,
+          `})`,
+          `writeFileSync(${JSON.stringify(plannedB)}, '')`,
+          `while (!existsSync(${JSON.stringify(startB)})) await new Promise(r => setTimeout(r, 20))`,
+          `const r = spawnSync(command, { shell: true, encoding: 'utf8', timeout: 15000 })`,
+          `process.stdout.write(r.stdout + r.stderr)`,
+          `cleanupBwrapMountPoints()`,
+          `process.exit(r.status ?? 1)`,
+        ].join('\n'),
+      )
+
+      const procA = spawn(process.execPath, [scriptA], {
+        env: { ...process.env, TMPDIR: BASE },
+      })
+      const exitA = new Promise<number | null>(resolve =>
+        procA.on('exit', code => resolve(code)),
+      )
+      const procB = spawn(process.execPath, [scriptB], {
+        env: { ...process.env, TMPDIR: BASE },
+      })
+      let outB = ''
+      procB.stdout?.on('data', chunk => {
+        outB += String(chunk)
+      })
+      procB.stderr?.on('data', chunk => {
+        outB += String(chunk)
+      })
+      const exitB = new Promise<number | null>(resolve =>
+        procB.on('exit', code => resolve(code)),
+      )
+
+      try {
+        await waitForFile(doneA)
+        expect(await exitA).toBe(0)
+        // A already finished and ran cleanup while B had planned LOCK.
+        expect(existsSync(LOCK)).toBe(true)
+
+        writeFileSync(startB, '')
+        expect(await exitB).toBe(0)
+        expect(outB).toContain(BOOTED)
+        expect(outB).toMatch(/rc=[1-9]/)
+        expect(existsSync(LOCK)).toBe(false)
+      } finally {
+        if (procA.exitCode === null && procA.signalCode === null) procA.kill()
+        if (procB.exitCode === null && procB.signalCode === null) procB.kill()
+      }
+    },
+    20000,
+  )
+
+  it.if(BWRAP_CAN_NAMESPACE)(
+    'keeps another process’s directory placeholder intact when both overlap and cleans it up after both exit',
+    async () => {
+      const modulePath = join(
+        import.meta.dir,
+        '../../src/sandbox/linux-sandbox-utils.ts',
+      )
+      const missingDir = join(AREA, 'repo', '.claude')
+      const nestedDeny = join(missingDir, 'settings.json')
+      const gateA = join(BASE, 'dir-gate-a')
+      const stopA = join(BASE, 'dir-stop-a')
+      const doneA = join(BASE, 'dir-done-a')
+      const gateB = join(BASE, 'dir-gate-b')
+      const stopB = join(BASE, 'dir-stop-b')
+
+      const scriptA = join(BASE, 'dir-proc-a.ts')
+      writeFileSync(
+        scriptA,
+        [
+          `import { spawnSync } from 'node:child_process'`,
+          `import { writeFileSync } from 'node:fs'`,
+          `import { wrapCommandWithSandboxLinux, cleanupBwrapMountPoints } from ${JSON.stringify(modulePath)}`,
+          `const command = await wrapCommandWithSandboxLinux({`,
+          `  command: ${JSON.stringify(`echo ready > ${gateA}; until [ -e ${stopA} ]; do sleep 0.02; done`)},`,
+          `  needsNetworkRestriction: false,`,
+          `  readConfig: { denyOnly: [] },`,
+          `  writeConfig: { allowOnly: [${JSON.stringify(AREA)}, ${JSON.stringify(BASE)}], denyWithinAllow: [${JSON.stringify(nestedDeny)}] },`,
+          `})`,
+          `const r = spawnSync(command, { shell: true, timeout: 15000 })`,
+          `if (r.status !== 0) process.exit(3)`,
+          `cleanupBwrapMountPoints()`,
+          `writeFileSync(${JSON.stringify(doneA)}, '')`,
+        ].join('\n'),
+      )
+
+      const scriptB = join(BASE, 'dir-proc-b.ts')
+      writeFileSync(
+        scriptB,
+        [
+          `import { spawnSync } from 'node:child_process'`,
+          `import { wrapCommandWithSandboxLinux, cleanupBwrapMountPoints } from ${JSON.stringify(modulePath)}`,
+          `const command = await wrapCommandWithSandboxLinux({`,
+          `  command: ${JSON.stringify(`echo ready > ${gateB}; until [ -e ${stopB} ]; do sleep 0.02; done; echo ${BOOTED}; mkdir -p ${missingDir} 2>&1; echo PWNED > ${nestedDeny} 2>&1; echo rc=$?`)},`,
+          `  needsNetworkRestriction: false,`,
+          `  readConfig: { denyOnly: [] },`,
+          `  writeConfig: { allowOnly: [${JSON.stringify(AREA)}, ${JSON.stringify(BASE)}], denyWithinAllow: [${JSON.stringify(nestedDeny)}] },`,
+          `})`,
+          `const r = spawnSync(command, { shell: true, encoding: 'utf8', timeout: 15000 })`,
+          `process.stdout.write(r.stdout + r.stderr)`,
+          `cleanupBwrapMountPoints()`,
+          `process.exit(r.status ?? 1)`,
+        ].join('\n'),
+      )
+
+      const procA = spawn(process.execPath, [scriptA], {
+        env: { ...process.env, TMPDIR: BASE },
+      })
+      const exitA = new Promise<number | null>(resolve =>
+        procA.on('exit', code => resolve(code)),
+      )
+      let procB: ReturnType<typeof spawn> | undefined
+
+      try {
+        await waitForFile(gateA)
+        expect(existsSync(missingDir)).toBe(true)
+
+        procB = spawn(process.execPath, [scriptB], {
+          env: { ...process.env, TMPDIR: BASE },
+        })
+        let outB = ''
+        procB.stdout?.on('data', chunk => {
+          outB += String(chunk)
+        })
+        procB.stderr?.on('data', chunk => {
+          outB += String(chunk)
+        })
+        const exitB = new Promise<number | null>(resolve =>
+          procB!.on('exit', code => resolve(code)),
+        )
+
+        await waitForFile(gateB)
+        writeFileSync(stopA, '')
+        await waitForFile(doneA)
+        expect(await exitA).toBe(0)
+
+        writeFileSync(stopB, '')
+        expect(await exitB).toBe(0)
+        expect(outB).toContain(BOOTED)
+        expect(outB).toMatch(/rc=[1-9]/)
+        expect(existsSync(nestedDeny)).toBe(false)
+        expect(existsSync(missingDir)).toBe(false)
+      } finally {
+        if (procA.exitCode === null && procA.signalCode === null) procA.kill()
+        if (procB && procB.exitCode === null && procB.signalCode === null) {
+          procB.kill()
+        }
+      }
+    },
+    20000,
   )
 })
 

@@ -2,7 +2,7 @@ import { quote } from '../utils/shell-quote.js'
 import { logForDebugging } from '../utils/debug.js'
 import { realPathOf, wayTo } from '../utils/real-path.js'
 import { whichSync } from '../utils/which.js'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import * as fs from 'fs'
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
@@ -664,6 +664,271 @@ async function linuxGetMandatoryDenyPaths(
 // be cleaned up explicitly.
 const bwrapMountPoints: Set<string> = new Set()
 
+// Subset of bwrapMountPoints planned by wraps that returned a command (rather
+// than throwing before bwrap could run). Only these may hand off deletion to
+// another process via a `cleanup` marker when deferred.
+const committedBwrapMountPoints: Set<string> = new Set()
+
+// Existing mount points (or their placeholder ancestors) leased from the
+// cross-process registry so another process does not unlink them mid-run.
+const leasedExistingMountPoints: Set<string> = new Set()
+
+// Map from mount point path to its registry entry dir, captured at wrap time
+// so cleanup reaches the same entry even if TMPDIR changes later.
+const mountLeaseEntries: Map<string, string> = new Map()
+
+const LEASE_LOCK_RETRIES = 100
+const LEASE_LOCK_WAIT_MS = 2
+const LEASE_EMPTY_LOCK_STALE_MS = 50
+const SLEEP_SAB = new Int32Array(new SharedArrayBuffer(4))
+
+let cachedProcId: string | undefined
+let invalidLeaseRootLogged = false
+
+function parseProcStatStartTime(statText: string): string | undefined {
+  const rparen = statText.lastIndexOf(')')
+  if (rparen === -1) return undefined
+  const fields = statText
+    .slice(rparen + 1)
+    .trimStart()
+    .split(/\s+/)
+  // Field 3 (state) is index 0 after ')'; field 22 (starttime) is index 19.
+  if (fields.length <= 19 || fields[0] === 'Z') return undefined
+  return fields[19]
+}
+
+function getMyProcId(): string {
+  if (cachedProcId !== undefined) return cachedProcId
+  let startTime = '0'
+  try {
+    startTime =
+      parseProcStatStartTime(fs.readFileSync('/proc/self/stat', 'utf8')) ?? '0'
+  } catch {
+    // Fallback to pid-only check when /proc/self/stat is unavailable.
+  }
+  cachedProcId = `${process.pid}-${startTime}`
+  return cachedProcId
+}
+
+function isLeaseHolderAlive(procId: string): boolean {
+  const dash = procId.indexOf('-')
+  if (dash <= 0) return false
+  const pid = Number(procId.slice(0, dash))
+  const startTime = procId.slice(dash + 1)
+  if (!Number.isInteger(pid) || pid <= 0 || !startTime) return false
+  if (pid === process.pid) return procId === getMyProcId()
+  try {
+    const parsed = parseProcStatStartTime(
+      fs.readFileSync(`/proc/${pid}/stat`, 'utf8'),
+    )
+    if (parsed === undefined) return false
+    return startTime === '0' ? true : parsed === startTime
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ESRCH') return false
+    // Fail closed if /proc/<pid>/stat cannot be inspected (e.g. EACCES).
+    return true
+  }
+}
+
+function isOwnedPrivateDir(dirPath: string): boolean {
+  try {
+    const stat = fs.lstatSync(dirPath)
+    const uid = process.getuid?.()
+    return (
+      !stat.isSymbolicLink() &&
+      stat.isDirectory() &&
+      (uid === undefined || stat.uid === uid) &&
+      (stat.mode & 0o077) === 0
+    )
+  } catch {
+    return false
+  }
+}
+
+function ensureMountLeaseRoot(): string | undefined {
+  const uid = process.getuid?.()
+  const root = path.join(tmpdir(), `srt-mount-leases-${uid ?? 'user'}`)
+  try {
+    try {
+      fs.lstatSync(root)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return undefined
+      try {
+        fs.mkdirSync(root, { mode: 0o700 })
+        fs.chmodSync(root, 0o700)
+      } catch (mkErr) {
+        if ((mkErr as NodeJS.ErrnoException).code !== 'EEXIST') return undefined
+      }
+    }
+    if (isOwnedPrivateDir(root)) return root
+    if (!invalidLeaseRootLogged) {
+      invalidLeaseRootLogged = true
+      logForDebugging(
+        `[Sandbox Linux] Ignoring unsafe mount lease directory: ${root}`,
+        { level: 'warn' },
+      )
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+function leaseEntryDirFor(root: string, dest: string): string {
+  const hash = createHash('sha256').update(dest).digest('hex')
+  return path.join(root, hash)
+}
+
+function withMountEntryLock<T>(
+  entryDir: string,
+  createDir: boolean,
+  fn: () => T,
+): { acquired: true; value: T } | { acquired: false } {
+  const ensureDir = (): boolean => {
+    try {
+      fs.lstatSync(entryDir)
+    } catch (err) {
+      if (!createDir || (err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return false
+      }
+      try {
+        fs.mkdirSync(entryDir, { recursive: true, mode: 0o700 })
+        fs.chmodSync(entryDir, 0o700)
+      } catch (mkErr) {
+        if ((mkErr as NodeJS.ErrnoException).code !== 'EEXIST') return false
+      }
+    }
+    return isOwnedPrivateDir(entryDir)
+  }
+
+  if (!ensureDir()) return { acquired: false }
+
+  const lockPath = path.join(entryDir, '.lock')
+  for (let attempt = 0; attempt < LEASE_LOCK_RETRIES; attempt++) {
+    try {
+      const fd = fs.openSync(
+        lockPath,
+        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+        0o600,
+      )
+      try {
+        fs.writeFileSync(fd, getMyProcId())
+      } finally {
+        fs.closeSync(fd)
+      }
+      try {
+        return { acquired: true, value: fn() }
+      } finally {
+        try {
+          fs.unlinkSync(lockPath)
+        } catch {
+          // Ignore unlock errors
+        }
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        if (!createDir || !ensureDir()) return { acquired: false }
+        continue
+      }
+      if (code !== 'EEXIST') return { acquired: false }
+      try {
+        const st = fs.lstatSync(lockPath)
+        const holder = fs.readFileSync(lockPath, 'utf8').trim()
+        const stale =
+          (holder !== '' && !isLeaseHolderAlive(holder)) ||
+          (holder === '' && Date.now() - st.mtimeMs > LEASE_EMPTY_LOCK_STALE_MS)
+        if (stale) {
+          try {
+            fs.unlinkSync(lockPath)
+          } catch {
+            // Another process removed it
+          }
+          continue
+        }
+      } catch {
+        // Lock vanished before inspection; retry immediately
+        continue
+      }
+      Atomics.wait(SLEEP_SAB, 0, 0, LEASE_LOCK_WAIT_MS)
+    }
+  }
+  return { acquired: false }
+}
+
+/**
+ * Acquire a cross-process lease on `dest` so other processes do not unlink it
+ * while this sandbox is running.
+ *
+ * For `'existing'`, returns `false` if `dest` vanished before the lease was
+ * acquired so the caller can fall back to creating a placeholder.
+ */
+function acquireMountLease(
+  dest: string,
+  kind: 'planned' | 'existing',
+): string | undefined {
+  const root = ensureMountLeaseRoot()
+  if (root === undefined) {
+    return kind === 'existing' && !fs.existsSync(dest) ? 'vanished' : undefined
+  }
+  const entryDir = leaseEntryDirFor(root, dest)
+  if (kind === 'existing' && !fs.existsSync(entryDir)) {
+    return fs.existsSync(dest) ? root : 'vanished'
+  }
+
+  const res = withMountEntryLock(entryDir, kind === 'planned', () => {
+    if (kind === 'existing' && !fs.existsSync(dest)) {
+      return false
+    }
+    const leasePath = path.join(entryDir, `lease.${getMyProcId()}`)
+    fs.writeFileSync(leasePath, '')
+    return true
+  })
+
+  if (!res.acquired) {
+    if (kind === 'existing' && !fs.existsSync(dest)) {
+      return 'vanished'
+    }
+    return root
+  }
+  if (!res.value) {
+    return 'vanished'
+  }
+
+  mountLeaseEntries.set(dest, entryDir)
+  if (kind === 'existing') {
+    leasedExistingMountPoints.add(dest)
+  }
+  return root
+}
+
+function tryRemoveMountPoint(mountPoint: string): void {
+  try {
+    // Only remove if it's still the empty file/directory bwrap created.
+    // If something else has written real content, leave it alone.
+    const stat = fs.statSync(mountPoint)
+    if (stat.isFile() && stat.size === 0) {
+      fs.unlinkSync(mountPoint)
+      logForDebugging(
+        `[Sandbox Linux] Cleaned up bwrap mount point (file): ${mountPoint}`,
+      )
+    } else if (stat.isDirectory()) {
+      // Empty directory mount points are created for intermediate
+      // components (Fix 2). Only remove if still empty.
+      const entries = fs.readdirSync(mountPoint)
+      if (entries.length === 0) {
+        fs.rmdirSync(mountPoint)
+        logForDebugging(
+          `[Sandbox Linux] Cleaned up bwrap mount point (dir): ${mountPoint}`,
+        )
+      }
+    }
+  } catch {
+    // Ignore cleanup errors — the file may have already been removed
+  }
+}
+
 // The source of the empty-directory mount points: at most one at a time, made
 // on first use, reused while a sandbox is running, and removed with the mount
 // points — never before, because a live bind's source must stay.
@@ -1178,33 +1443,75 @@ export function cleanupBwrapMountPoints(opts?: { force?: boolean }): void {
 
   // Deepest first: a sandbox wrapped while another's directory mount point is
   // there gets its own inside it, and a directory goes only when it is empty.
-  const deepestFirst = [...bwrapMountPoints].sort((a, b) => b.length - a.length)
+  const allTracked = new Set([
+    ...bwrapMountPoints,
+    ...leasedExistingMountPoints,
+  ])
+  const deepestFirst = [...allTracked].sort((a, b) => b.length - a.length)
   for (const mountPoint of deepestFirst) {
-    try {
-      // Only remove if it's still the empty file/directory bwrap created.
-      // If something else has written real content, leave it alone.
-      const stat = fs.statSync(mountPoint)
-      if (stat.isFile() && stat.size === 0) {
-        fs.unlinkSync(mountPoint)
-        logForDebugging(
-          `[Sandbox Linux] Cleaned up bwrap mount point (file): ${mountPoint}`,
-        )
-      } else if (stat.isDirectory()) {
-        // Empty directory mount points are created for intermediate
-        // components (Fix 2). Only remove if still empty.
-        const entries = fs.readdirSync(mountPoint)
-        if (entries.length === 0) {
-          fs.rmdirSync(mountPoint)
-          logForDebugging(
-            `[Sandbox Linux] Cleaned up bwrap mount point (dir): ${mountPoint}`,
-          )
+    const isOwned = bwrapMountPoints.has(mountPoint)
+    const isCommitted = committedBwrapMountPoints.has(mountPoint)
+    const entryDir = mountLeaseEntries.get(mountPoint)
+    if (entryDir !== undefined) {
+      const leaseFile = `lease.${getMyProcId()}`
+      const res = withMountEntryLock(entryDir, false, () => {
+        try {
+          fs.unlinkSync(path.join(entryDir, leaseFile))
+        } catch {
+          // Already removed
         }
+        let hasLiveOthers = false
+        for (const name of fs.readdirSync(entryDir)) {
+          if (!name.startsWith('lease.')) continue
+          const holder = name.slice('lease.'.length)
+          if (isLeaseHolderAlive(holder)) {
+            hasLiveOthers = true
+          } else {
+            try {
+              fs.unlinkSync(path.join(entryDir, name))
+            } catch {
+              // Ignore stale lease removal errors
+            }
+          }
+        }
+        const cleanupMarker = path.join(entryDir, 'cleanup')
+        if (hasLiveOthers) {
+          if (isCommitted) {
+            try {
+              fs.writeFileSync(cleanupMarker, '')
+            } catch {
+              // Ignore marker write errors
+            }
+          }
+          return
+        }
+        if (isOwned || fs.existsSync(cleanupMarker)) {
+          tryRemoveMountPoint(mountPoint)
+          try {
+            fs.unlinkSync(cleanupMarker)
+          } catch {
+            // No marker to remove
+          }
+        }
+      })
+      if (res.acquired) {
+        try {
+          fs.rmdirSync(entryDir)
+          fs.rmdirSync(path.dirname(entryDir))
+        } catch {
+          // Entry or registry dir still holds other entries
+        }
+      } else if (isOwned && !fs.existsSync(entryDir)) {
+        tryRemoveMountPoint(mountPoint)
       }
-    } catch {
-      // Ignore cleanup errors — the file may have already been removed
+    } else if (isOwned) {
+      tryRemoveMountPoint(mountPoint)
     }
   }
   bwrapMountPoints.clear()
+  committedBwrapMountPoints.clear()
+  leasedExistingMountPoints.clear()
+  mountLeaseEntries.clear()
   if (emptyMountSourceDir !== undefined) {
     try {
       // rmdirSync, not a recursive remove: it neither follows a symlink nor
@@ -2101,7 +2408,11 @@ async function generateFilesystemArgs(
   mandatoryDenySearchDepth: number = DEFAULT_MANDATORY_DENY_SEARCH_DEPTH,
   allowGitConfig = false,
   abortSignal?: AbortSignal,
-): Promise<{ args: string[]; mandatoryDenyArgs: number }> {
+): Promise<{
+  args: string[]
+  mandatoryDenyArgs: number
+  plannedMountPoints: string[]
+}> {
   const args: string[] = []
   const startedIn = workingDirectory()
   // fs already imported
@@ -2146,6 +2457,13 @@ async function generateFilesystemArgs(
   // tampered with in between) would leave the binds already emitted pointing
   // at a directory this same call has just judged not ours.
   let emptySource: string | undefined
+  const plannedMountPoints: string[] = []
+  let leaseRegistryDir: string | undefined
+  const recordLeaseRoot = (root: string | undefined): void => {
+    if (root !== undefined && root !== 'vanished') {
+      leaseRegistryDir ??= root
+    }
+  }
   // Where a mount given `p` lands: `p` fully resolved, every symlink on the
   // way and not one hop. One resolution per path per wrap, so every predicate
   // below sees the same answer, and none before the mandatory-deny scan's
@@ -2878,16 +3196,35 @@ async function generateFilesystemArgs(
         ) {
           return none(`${file} is a file, in a directory that is read-only`)
         }
-        seenDenyWrite.add(file)
-        decidedMountPoints.add(file)
-        return { dest: file, kind: MountPointKind.Held }
+        const fileLease = acquireMountLease(file, 'existing')
+        if (fileLease !== 'vanished') {
+          recordLeaseRoot(fileLease)
+          seenDenyWrite.add(file)
+          decidedMountPoints.add(file)
+          return { dest: file, kind: MountPointKind.Held }
+        }
       }
 
       // A component with a deny path beneath it is covered by an empty
       // read-only directory, which blocks creating it and everything below it
       // exactly as /dev/null does and stays traversable; as a file it breaks
       // tools that expect a directory there. Whatever the order of denyPaths.
-      const dest = findFirstNonExistentComponent(absentPath)
+      let dest = findFirstNonExistentComponent(absentPath)
+      // If an ancestor placeholder was removed concurrently before we leased
+      // it, recompute dest so we create the placeholder at the missing root.
+      for (let retry = 0; retry < 3; retry++) {
+        let ancestorVanished = false
+        for (const anc of [...properAncestors(dest)].reverse()) {
+          const ancLease = acquireMountLease(anc, 'existing')
+          if (ancLease === 'vanished') {
+            ancestorVanished = true
+            break
+          }
+          recordLeaseRoot(ancLease)
+        }
+        if (!ancestorVanished) break
+        dest = findFirstNonExistentComponent(absentPath)
+      }
       decidedMountPoints.add(dest)
       const kind = makeableMountPoint(
         dest,
@@ -2904,7 +3241,9 @@ async function generateFilesystemArgs(
         // cleanupBwrapMountPoints() to remove. An existing file that looks
         // like a mount point may be the caller's own, or that of another
         // process's sandbox still running, whose deny goes with it.
+        recordLeaseRoot(acquireMountLease(dest, 'planned'))
         bwrapMountPoints.add(dest)
+        plannedMountPoints.push(dest)
         registerExitCleanupHandler()
       }
       return { dest, kind }
@@ -2999,67 +3338,72 @@ async function generateFilesystemArgs(
         continue
       }
 
-      // Handle non-existent paths by mounting /dev/null to block creation.
-      // Without this, a sandboxed process could mkdir+write a denied path that
-      // doesn't exist yet, bypassing the deny rule entirely.
+      // Existing paths within allowed write paths get a read-only bind onto
+      // themselves. If a cross-process placeholder vanishes right before we
+      // acquire its lease, fall through to create a placeholder instead.
       if (
-        decidedMountPointOver(normalizedPath) !== undefined ||
-        !fs.existsSync(normalizedPath)
+        decidedMountPointOver(normalizedPath) === undefined &&
+        fs.existsSync(normalizedPath)
       ) {
-        const placeholder = mountPointFor(normalizedPath)
-        if (placeholder !== undefined) {
-          const { dest, kind } = placeholder
-          const source = mountSourceFor(placeholder)
-          denyWriteArgs.push('--ro-bind', source, dest)
-          // The first of the denies that share the destination. The record is
-          // purely additive: it only gives the tmpfs and mask comparisons
-          // below a second spelling to test, and `dest` itself is always
-          // tested.
-          denyWriteRawDests.set(dest, rawPath)
+        if (meetsAnyAllowedWritePath(normalizedPath)) {
+          // Already unwritable under a read-only denied directory (the
+          // existing-path twin of the stub skip above). Veto (ii) keeps the
+          // covering bind through the emission filter; a dest ANY deny entry
+          // reaches through a symlink keeps its own bind, so that the plan does
+          // not depend on which spelling of it the loop sees first.
+          if (
+            !symlinkedDenySpellingDests.has(normalizedPath) &&
+            coveredBySafeReadOnlyDenyDir(normalizedPath)
+          ) {
+            logForDebugging(
+              `[Sandbox Linux] Skipping deny path already under read-only denied directory: ${normalizedPath}`,
+            )
+            continue
+          }
+          const existingLease = acquireMountLease(normalizedPath, 'existing')
+          if (existingLease !== 'vanished') {
+            recordLeaseRoot(existingLease)
+            // A deny's read-only bind is emitted after every allow bind, so an
+            // allowed write path beneath it comes back read-only instead of
+            // stopping the sandbox from starting. Say so: the config asked for
+            // both and only the deny takes effect.
+            for (const buried of allowedWritePaths) {
+              if (isStrictlyUnder(buried, normalizedPath)) {
+                logForDebugging(
+                  `[Sandbox Linux] Write deny ${normalizedPath} covers allowed write path ${buried}; ${buried} will be read-only`,
+                  { level: 'warn' },
+                )
+              }
+            }
+            denyWriteArgs.push('--ro-bind', normalizedPath, normalizedPath)
+            denyWriteRawDests.set(normalizedPath, rawPath)
+            continue
+          }
+        } else {
           logForDebugging(
-            kind === MountPointKind.Unmakeable
-              ? `[Sandbox Linux] No mount point at ${dest}, which neither bubblewrap nor the command can create, for ${normalizedPath}`
-              : `[Sandbox Linux] Mounted ${source} at ${dest} to block creation of ${normalizedPath}`,
-          )
-        }
-        continue
-      }
-
-      // Only add deny binding if this path is within an allowed write path or
-      // holds one. Otherwise all of it is already read-only from the initial
-      // --ro-bind / /
-      if (meetsAnyAllowedWritePath(normalizedPath)) {
-        // Already unwritable under a read-only denied directory (the
-        // existing-path twin of the stub skip above). Veto (ii) keeps the
-        // covering bind through the emission filter; a dest ANY deny entry
-        // reaches through a symlink keeps its own bind, so that the plan does
-        // not depend on which spelling of it the loop sees first.
-        if (
-          !symlinkedDenySpellingDests.has(normalizedPath) &&
-          coveredBySafeReadOnlyDenyDir(normalizedPath)
-        ) {
-          logForDebugging(
-            `[Sandbox Linux] Skipping deny path already under read-only denied directory: ${normalizedPath}`,
+            `[Sandbox Linux] Skipping deny path not within allowed paths: ${normalizedPath}`,
           )
           continue
         }
-        // A deny's read-only bind is emitted after every allow bind, so an
-        // allowed write path beneath it comes back read-only instead of
-        // stopping the sandbox from starting. Say so: the config asked for
-        // both and only the deny takes effect.
-        for (const buried of allowedWritePaths) {
-          if (isStrictlyUnder(buried, normalizedPath)) {
-            logForDebugging(
-              `[Sandbox Linux] Write deny ${normalizedPath} covers allowed write path ${buried}; ${buried} will be read-only`,
-              { level: 'warn' },
-            )
-          }
-        }
-        denyWriteArgs.push('--ro-bind', normalizedPath, normalizedPath)
-        denyWriteRawDests.set(normalizedPath, rawPath)
-      } else {
+      }
+
+      // Handle non-existent paths by mounting /dev/null to block creation.
+      // Without this, a sandboxed process could mkdir+write a denied path that
+      // doesn't exist yet, bypassing the deny rule entirely.
+      const placeholder = mountPointFor(normalizedPath)
+      if (placeholder !== undefined) {
+        const { dest, kind } = placeholder
+        const source = mountSourceFor(placeholder)
+        denyWriteArgs.push('--ro-bind', source, dest)
+        // The first of the denies that share the destination. The record is
+        // purely additive: it only gives the tmpfs and mask comparisons
+        // below a second spelling to test, and `dest` itself is always
+        // tested.
+        denyWriteRawDests.set(dest, rawPath)
         logForDebugging(
-          `[Sandbox Linux] Skipping deny path not within allowed paths: ${normalizedPath}`,
+          kind === MountPointKind.Unmakeable
+            ? `[Sandbox Linux] No mount point at ${dest}, which neither bubblewrap nor the command can create, for ${normalizedPath}`
+            : `[Sandbox Linux] Mounted ${source} at ${dest} to block creation of ${normalizedPath}`,
         )
       }
     }
@@ -3460,6 +3804,14 @@ async function generateFilesystemArgs(
     }
   }
 
+  if (
+    leaseRegistryDir !== undefined &&
+    mountForms(leaseRegistryDir).some(isWithinAnyAllowedWritePath)
+  ) {
+    const canonicalLeaseDir = canonicalForm(leaseRegistryDir)
+    args.push('--ro-bind', canonicalLeaseDir, canonicalLeaseDir)
+  }
+
   // INVARIANT: the fake-file store directory must never be writable from
   // inside the sandbox. If it were, a sandboxed process could plant a
   // symlink at a fake path and a later host-side write() would follow it,
@@ -3482,7 +3834,7 @@ async function generateFilesystemArgs(
     args.push('--ro-bind', emptySource, emptySource)
   }
 
-  return { args, mandatoryDenyArgs }
+  return { args, mandatoryDenyArgs, plannedMountPoints }
 }
 
 /**
@@ -3781,7 +4133,11 @@ export async function wrapCommandWithSandboxLinux(
     }
 
     // ========== FILESYSTEM RESTRICTIONS ==========
-    const { args: fsArgs, mandatoryDenyArgs } = await generateFilesystemArgs(
+    const {
+      args: fsArgs,
+      mandatoryDenyArgs,
+      plannedMountPoints,
+    } = await generateFilesystemArgs(
       readConfig,
       writeConfig,
       maskedFileBinds,
@@ -3926,6 +4282,9 @@ export async function wrapCommandWithSandboxLinux(
     // INVARIANT: a wrap that hands out a command is in the count when it does,
     // whatever a forced cleanup did meanwhile: its caller gives one back.
     if (forcedCleanups !== countedAfter) activeSandboxCount++
+    for (const mp of plannedMountPoints) {
+      committedBwrapMountPoints.add(mp)
+    }
     return wrappedCommand
   } catch (error) {
     // Undo the activeSandboxCount increment — the caller won't call
