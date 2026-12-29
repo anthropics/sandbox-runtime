@@ -7,6 +7,8 @@ import type { SandboxRuntimeConfig } from './sandbox/sandbox-config.js'
 import { spawn, type ChildProcess } from 'child_process'
 import { logForDebugging } from './utils/debug.js'
 import { loadConfig, loadConfigFromString } from './utils/config-loader.js'
+import { getPlatform } from './utils/platform.js'
+import { forwardWindowSizeChange } from './sandbox/linux-window-size.js'
 import * as readline from 'readline'
 import * as fs from 'fs'
 import * as net from 'net'
@@ -717,6 +719,10 @@ async function main(): Promise<void> {
               console.error(`Failed to execute command: ${error.message}`)
               process.exit(1)
             })
+            const { pid } = spawned
+            if (getPlatform() === 'linux' && pid !== undefined) {
+              process.on('SIGWINCH', () => forwardWindowSizeChange(pid))
+            }
           }
 
           // Handle cleanup on interrupt
