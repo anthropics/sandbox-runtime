@@ -2704,9 +2704,14 @@ async function generateFilesystemArgs(
     // last word on its subtree unless a tmpfs above it drops that bind at
     // emission. Where a veto could apply, keep the stub: the pre-existing
     // abort is preferable to a silently creatable deny path.
-    const coveringDirUnsafeVerdicts = new Map<string, boolean>()
-    const coveringDirIsUnsafe = (denyDir: string): boolean => {
-      const cached = coveringDirUnsafeVerdicts.get(denyDir)
+    const bindVerdicts = new Map<string, boolean>()
+    const placeholderVerdicts = new Map<string, boolean>()
+    const coveringDirIsUnsafe = (
+      denyDir: string,
+      forPlaceholder: boolean,
+    ): boolean => {
+      const verdicts = forPlaceholder ? placeholderVerdicts : bindVerdicts
+      const cached = verdicts.get(denyDir)
       if (cached !== undefined) {
         return cached
       }
@@ -2739,12 +2744,25 @@ async function generateFilesystemArgs(
         //     bind is not the last word on that subtree. A tmpfs containing
         //     only a raw spelling it was reached through counts too; that
         //     over-predicts, which only keeps a stub.
+        //     A placeholder is not kept for it when an allowed write path
+        //     beneath that tmpfs holds the dir: the write path is bound back
+        //     over the tmpfs and the dir's read-only bind lands on top, or
+        //     neither is and the tmpfs hides the placeholder's path too.
         vetoInputs.prospectiveReadDenyTmpfsDirsBothForms.some(tmpfsDir =>
           [denyDir, ...(readOnlyDenyDirSpellings.get(denyDir) ?? [])].some(
-            spelling => isAtOrUnder(spelling, tmpfsDir),
+            spelling =>
+              isAtOrUnder(spelling, tmpfsDir) &&
+              !(
+                forPlaceholder &&
+                allowedWritePaths.some(
+                  writePath =>
+                    isAtOrUnder(writePath, tmpfsDir) &&
+                    isAtOrUnder(spelling, writePath),
+                )
+              ),
           ),
         )
-      coveringDirUnsafeVerdicts.set(denyDir, unsafe)
+      verdicts.set(denyDir, unsafe)
       return unsafe
     }
     // Materialized once: the pre-pass above fully populates the map and the
@@ -2768,11 +2786,14 @@ async function generateFilesystemArgs(
     // coveringDirIsUnsafe veto? Strictly, because a deny equal to a recorded
     // directory IS that covering bind and must be emitted (an absent path
     // never equals one). Stops at the first vetoed covering directory.
-    const coveredBySafeReadOnlyDenyDir = (candidate: string): boolean => {
+    const coveredBySafeReadOnlyDenyDir = (
+      candidate: string,
+      forPlaceholder: boolean,
+    ): boolean => {
       let covered = false
       for (const denyDir of readOnlyDenyDirs) {
         if (!isStrictlyUnder(candidate, denyDir)) continue
-        if (coveringDirIsUnsafe(denyDir)) {
+        if (coveringDirIsUnsafe(denyDir, forPlaceholder)) {
           if (denyDir === '/') {
             // A vetoed '/' does not disqualify an inner recorded directory:
             // everything lies beneath it, so it would veto every skip and
@@ -2856,7 +2877,7 @@ async function generateFilesystemArgs(
         !uncoveredWritePaths.some(allowedPath =>
           isAtOrUnder(absentPath, allowedPath),
         ) ||
-        coveredBySafeReadOnlyDenyDir(absentPath)
+        coveredBySafeReadOnlyDenyDir(absentPath, true)
       ) {
         return none('it is read-only there')
       }
@@ -3036,7 +3057,7 @@ async function generateFilesystemArgs(
         // not depend on which spelling of it the loop sees first.
         if (
           !symlinkedDenySpellingDests.has(normalizedPath) &&
-          coveredBySafeReadOnlyDenyDir(normalizedPath)
+          coveredBySafeReadOnlyDenyDir(normalizedPath, false)
         ) {
           logForDebugging(
             `[Sandbox Linux] Skipping deny path already under read-only denied directory: ${normalizedPath}`,
