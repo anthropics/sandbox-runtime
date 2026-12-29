@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -491,6 +492,48 @@ describe.if(isLinux)('Deny stubs under a read-only denied directory', () => {
       )
       expect(started.stderr ?? '').not.toMatch(/Read-only file system/i)
       expect(started.status).toBe(0)
+    },
+  )
+
+  it('skips stubs when the write-denied cwd is an allowed write path beneath a denyRead tmpfs', async () => {
+    // A read-only checkout re-allowed inside a hidden parent. The parent's
+    // tmpfs contains the cwd, but the cwd is bound back over it and its
+    // read-only re-bind is emitted on top of that.
+    process.chdir(PROJ)
+
+    const command = await wrap([PROJ], [BASE], [PROJ])
+
+    const tmpfs = lastIndexOfMount(command, '--tmpfs', BASE)
+    const restored = lastIndexOfMount(command, '--bind', PROJ, PROJ)
+    const readOnly = lastIndexOfMount(command, '--ro-bind', PROJ, PROJ)
+    expect(tmpfs).toBeGreaterThan(-1)
+    expect(restored).toBeGreaterThan(tmpfs)
+    expect(readOnly).toBeGreaterThan(restored)
+    expect(command).not.toContain(`/dev/null ${PROJ}/`)
+  })
+
+  it.skipIf(!BWRAP_CAN_NAMESPACE)(
+    'starts in a write-denied cwd beneath a denyRead tmpfs, with both denies enforced',
+    async () => {
+      const hidden = join(BASE, 'hidden.txt')
+      const dotfile = join(PROJ, '.gitconfig')
+      const readme = join(PROJ, 'README.md')
+      writeFileSync(hidden, 'secret\n')
+      process.chdir(PROJ)
+
+      const run = runIn(
+        await wrap(
+          [PROJ],
+          [BASE],
+          [PROJ],
+          `cat ${readme}; cat ${hidden}; touch ${dotfile}; echo x >> ${readme}; echo RAN`,
+        ),
+      )
+
+      expect(run.stdout).toBe('# test\nRAN\n')
+      expect(run.stderr).not.toMatch(/bwrap:/)
+      expect(existsSync(dotfile)).toBe(false)
+      expect(readFileSync(readme, 'utf8')).toBe('# test\n')
     },
   )
 
