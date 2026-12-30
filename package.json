@@ -94,5 +94,8 @@
       "eslint --fix --cache --cache-location=node_modules/.cache/.eslintcache",
       "prettier --write"
     ]
+  },
+  "optionalDependencies": {
+    "longmemory": "^2.1.6"
   }
 }
