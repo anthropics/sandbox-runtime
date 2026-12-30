@@ -406,10 +406,11 @@ describe('buildMaskedFileBinds', () => {
     store.dispose()
   })
 
-  test('skips a masked file with non-UTF-8 content', () => {
+  test('denies a masked file with non-UTF-8 content', () => {
     // 0xFF is never valid in UTF-8. A utf8 read would silently replace it
-    // with U+FFFD and the proxy would inject corrupted bytes; we skip
-    // instead so the misconfiguration surfaces.
+    // with U+FFFD and the proxy would inject corrupted bytes, so the file
+    // cannot be faked. It must degrade to deny: a file the config says to
+    // mask must never stay readable verbatim inside the sandbox.
     const binFile = join(FIXTURE_DIR, 'binary-cred')
     writeFileSync(binFile, Buffer.from([0x67, 0x68, 0x70, 0x5f, 0xff, 0xfe]))
     const reg = new SentinelRegistry()
@@ -421,8 +422,32 @@ describe('buildMaskedFileBinds', () => {
       store,
     )
     expect(binds).toHaveLength(0)
-    expect(degradeToDenyPaths).toHaveLength(0)
+    expect(degradeToDenyPaths).toEqual([realpathSync(binFile)])
     expect(reg.size).toBe(0)
+    store.dispose()
+  })
+
+  test('warns at default verbosity for a non-UTF-8 masked file', () => {
+    // The deny above is only useful if the operator learns why the file
+    // became unreadable, so the warning must not be debug-only.
+    const binFile = join(FIXTURE_DIR, 'binary-cred')
+    writeFileSync(binFile, Buffer.from([0x67, 0x68, 0x70, 0x5f, 0xff, 0xfe]))
+    const reg = new SentinelRegistry()
+    const store = new MaskedFileStore()
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+    let warned = ''
+    let warnCalls = 0
+    try {
+      buildMaskedFileBinds([{ path: binFile, mode: 'mask' }], [], reg, store)
+      warnCalls = warnSpy.mock.calls.length
+      warned = String(warnSpy.mock.calls[0]?.[0] ?? '')
+    } finally {
+      warnSpy.mockRestore()
+    }
+    expect(warnCalls).toBe(1)
+    expect(warned).toContain('non-UTF-8')
+    expect(warned).toContain(binFile)
+    expect(warned).toContain('DENIED')
     store.dispose()
   })
 

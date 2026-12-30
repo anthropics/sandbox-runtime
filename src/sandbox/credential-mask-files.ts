@@ -171,7 +171,10 @@ export interface MaskedFileBuildResult {
  * Entries whose path does not exist, is unreadable, or resolves to a
  * directory are skipped with a debug log — same posture as a masked env
  * var that's unset on the host: nothing to protect, and surfacing a hard
- * error would make a portable config brittle across machines.
+ * error would make a portable config brittle across machines. An entry
+ * whose file is not valid UTF-8 cannot be faked without corrupting it, so
+ * it is denied (pushed to `degradeToDenyPaths`) and warned about at
+ * default verbosity instead.
  *
  * The directory check is the authoritative one (the schema only catches a
  * trailing slash); whole-file masking has no meaning for a directory.
@@ -209,12 +212,19 @@ export function buildMaskedFileBinds(
       const raw = fs.readFileSync(realPath)
       content = raw.toString('utf8')
       if (Buffer.byteLength(content, 'utf8') !== raw.length) {
-        logForDebugging(
-          `[credential-mask] Skipping masked file with non-UTF-8 content ` +
-            `(binary credential files are not supported in mask mode): ` +
-            `${f.path}`,
-          { level: 'warn' },
-        )
+        // Binary content cannot be faked as text without corrupting it, so
+        // there is nothing to bind. Deny it: a file the config says to mask
+        // must never stay readable verbatim inside the sandbox. Warn at
+        // default verbosity — the file is now unreadable, and the operator
+        // needs to know why.
+        const msg =
+          `[sandbox-runtime] WARNING: credentials.files entry ` +
+          `"${f.path}" has non-UTF-8 (binary) content, which mask mode ` +
+          `cannot fake. The file is DENIED inside the sandbox. Convert it ` +
+          `to text, or remove the entry.`
+        console.warn(msg)
+        logForDebugging(msg, { level: 'warn' })
+        degradeToDenyPaths.push(realPath)
         continue
       }
     } catch (err) {
