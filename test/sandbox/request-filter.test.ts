@@ -10,9 +10,11 @@ import { join } from 'node:path'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
 import { createMitmCA } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
+import { encodeSandboxedCommand } from '../../src/sandbox/sandbox-utils.js'
 import type {
   FilterRequestCallback,
   RequestDecision,
+  RequestInfo,
 } from '../../src/sandbox/request-filter.js'
 
 const FIXTURE_DIR = join(import.meta.dir, '..', 'fixtures', 'tls-terminate')
@@ -338,6 +340,71 @@ describe('network.filterRequest', () => {
     },
     TEST_TIMEOUT,
   )
+
+  test(
+    'forwards Proxy-Authorization command attribution into RequestInfo on concurrent TLS-terminated tunnels',
+    async () => {
+      const TOKEN = 'tls-attr-token'
+      const ca = createMitmCA({ caCertPath: CA_CERT, caKeyPath: CA_KEY })
+      const seen = new Map<
+        string,
+        { command?: string; encodedCommand?: string }
+      >()
+      const proxy = createHttpProxyServer({
+        filter: () => true,
+        mitmCA: ca,
+        proxyAuthToken: TOKEN,
+        tlsTerminateUpstreamCA: CA_PEM,
+        filterRequest: async (req, info: RequestInfo | undefined) => {
+          const path = new URL(req.url).pathname
+          seen.set(path, {
+            command: info?.command,
+            encodedCommand: info?.encodedCommand,
+          })
+          return { action: 'allow' }
+        },
+      })
+      await new Promise<void>(r => proxy.listen(0, '127.0.0.1', () => r()))
+      try {
+        const port = (proxy.address() as AddressInfo).port
+        const cmdA = 'cmd-alpha-0123456789abcdef'
+        const cmdB = 'cmd-beta-fedcba9876543210'
+        const encA = encodeSandboxedCommand(cmdA)
+        const encB = encodeSandboxedCommand(cmdB)
+
+        const [resA, resB, resBare] = await Promise.all([
+          curl(port, `https://127.0.0.1:${upstreamPort}/from-a`, {
+            proxyAuth: `srt.${encA}:${TOKEN}`,
+          }),
+          curl(port, `https://127.0.0.1:${upstreamPort}/from-b`, {
+            proxyAuth: `srt.${encB}:${TOKEN}`,
+          }),
+          curl(port, `https://127.0.0.1:${upstreamPort}/from-bare`, {
+            proxyAuth: `srt:${TOKEN}`,
+          }),
+        ])
+        expect(resA.status).toBe(200)
+        expect(resB.status).toBe(200)
+        expect(resBare.status).toBe(200)
+
+        expect(seen.get('/from-a')).toEqual({
+          command: cmdA,
+          encodedCommand: encA,
+        })
+        expect(seen.get('/from-b')).toEqual({
+          command: cmdB,
+          encodedCommand: encB,
+        })
+        expect(seen.get('/from-bare')).toEqual({
+          command: undefined,
+          encodedCommand: undefined,
+        })
+      } finally {
+        await new Promise<void>(r => proxy.close(() => r()))
+      }
+    },
+    TEST_TIMEOUT,
+  )
 })
 
 type CurlResult = {
@@ -350,12 +417,18 @@ type CurlResult = {
 async function curl(
   proxyPort: number,
   url: string,
-  opts: { headers?: string[]; method?: string; body?: string } = {},
+  opts: {
+    headers?: string[]
+    method?: string
+    body?: string
+    proxyAuth?: string
+  } = {},
 ): Promise<CurlResult> {
   const args = [
     '-sS',
     '--proxy',
     `http://127.0.0.1:${proxyPort}`,
+    ...(opts.proxyAuth ? ['--proxy-user', opts.proxyAuth] : []),
     // An empty list overrides NO_PROXY, which would send curl around
     // the proxy under test for 127.0.0.1.
     '--noproxy',

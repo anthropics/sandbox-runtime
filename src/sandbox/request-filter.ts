@@ -144,6 +144,21 @@ export type RequestInfo = {
    * value, ... Some runtimes lower-case the names.
    */
   rawHeaders?: string[]
+  /**
+   * Attribution key parsed from the Proxy-Authorization username
+   * (`srt.<encodedCommand>`), decoded: the caller's `commandId` (cut to
+   * `SANDBOXED_COMMAND_KEY_LENGTH`), or the cut command text when none was
+   * given. Absent when the client used bare `srt` or proxy auth is off.
+   * Presented by the sandboxed process — a caller that binds per-command
+   * state to it needs a random `commandId` (see `registerCommandNetworkLists`).
+   */
+  command?: string
+  /**
+   * Raw base64 attribution suffix from the Proxy-Authorization username
+   * (`srt.<encodedCommand>`), the same value passed to `options.filter` and
+   * `onFilterRequestDenied`.
+   */
+  encodedCommand?: string
 }
 
 /**
