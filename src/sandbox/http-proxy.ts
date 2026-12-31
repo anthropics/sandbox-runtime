@@ -8,7 +8,10 @@ import { connect, isIP } from 'node:net'
 import { URL } from 'node:url'
 import { inspect } from 'node:util'
 import { logForDebugging } from '../utils/debug.js'
-import { encodedCommandFromProxyUser } from './sandbox-utils.js'
+import {
+  decodeSandboxedCommand,
+  encodedCommandFromProxyUser,
+} from './sandbox-utils.js'
 import {
   assertTlsTerminationSupported,
   type ByteBudget,
@@ -876,6 +879,12 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
               ambiguousRequestTarget: options.ambiguousRequestTarget,
               byteBudget,
               timeouts: options.tunnelTimeouts,
+              ...(auth.encodedCommand !== undefined
+                ? {
+                    encodedCommand: auth.encodedCommand,
+                    command: decodeSandboxedCommand(auth.encodedCommand),
+                  }
+                : {}),
               onEstablished: () => clearTimeout(deadline),
               onHandshakeProbe: isDone => {
                 handshakeDone = isDone
@@ -1252,6 +1261,12 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             requestTargetIsAmbiguous: read?.ambiguous,
             rawHeaders: [...req.rawHeaders],
             scheme: 'http',
+            ...(auth.encodedCommand !== undefined
+              ? {
+                  command: decodeSandboxedCommand(auth.encodedCommand),
+                  encodedCommand: auth.encodedCommand,
+                }
+              : {}),
           },
           options.denyHeader,
           options.plaintextHeaderSet === true,

@@ -326,6 +326,10 @@ export type TerminateTarget = {
   lookup?: LookupFunction
   /** Carries the upstream leg in place of a direct dial (see HttpProxyServerOptions.parentTunnel). */
   parentTunnel?: ParentTunnel
+  /** Attribution suffix from the CONNECT Proxy-Authorization username, forwarded on RequestInfo. */
+  encodedCommand?: string
+  /** Decoded attribution key from the CONNECT Proxy-Authorization username, forwarded on RequestInfo. */
+  command?: string
   /**
    * Called when filterRequest denies a parsed request, with the verified
    * method/URL and the decision reason. Carried on the target so the
@@ -1145,6 +1149,10 @@ async function forwardUpstream(
         requestTargetIsAmbiguous: read?.ambiguous,
         rawHeaders: [...req.rawHeaders],
         scheme: 'https',
+        ...(target.command !== undefined ? { command: target.command } : {}),
+        ...(target.encodedCommand !== undefined
+          ? { encodedCommand: target.encodedCommand }
+          : {}),
       },
       target.denyHeader,
     )

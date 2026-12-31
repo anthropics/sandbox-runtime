@@ -9,6 +9,7 @@ import {
   generateProxyEnvVars,
   proxyUsernameFor,
 } from '../../src/sandbox/sandbox-utils.js'
+import type { RequestInfo } from '../../src/sandbox/request-filter.js'
 
 describe('proxyUsernameFor / encodedCommandFromProxyUser', () => {
   it('bare "srt" when there is no encodedCommand', () => {
@@ -291,5 +292,48 @@ describe('HTTP proxy threads encodedCommand from Basic auth to filter()', () => 
     await once(sock, 'close')
 
     expect(reasons).toEqual(['denied by sandbox policy'])
+  })
+
+  it('threads command and encodedCommand into filterRequest RequestInfo on plain-HTTP requests', async () => {
+    const TOKEN = 'sekrit'
+    const seen: Array<{
+      command: string | undefined
+      encodedCommand: string | undefined
+    }> = []
+    proxy = createHttpProxyServer({
+      filter: () => true,
+      filterRequest: async (_req, info: RequestInfo | undefined) => {
+        seen.push({
+          command: info?.command,
+          encodedCommand: info?.encodedCommand,
+        })
+        return { action: 'deny', reason: 'stop here' }
+      },
+      proxyAuthToken: TOKEN,
+    })
+    proxy.listen(0, '127.0.0.1')
+    await once(proxy, 'listening')
+    const port = (proxy.address() as { port: number }).port
+
+    const commandId = 'cmd-plain-http-1234567890'
+    const enc = encodeSandboxedCommand(commandId)
+    for (const user of [`srt.${enc}`, 'srt']) {
+      const sock = connect(port, '127.0.0.1')
+      await once(sock, 'connect')
+      const basic = Buffer.from(`${user}:${TOKEN}`).toString('base64')
+      sock.write(
+        `GET http://example.test/check HTTP/1.1\r\n` +
+          `Host: example.test\r\n` +
+          `Proxy-Authorization: Basic ${basic}\r\n` +
+          `Connection: close\r\n\r\n`,
+      )
+      sock.resume()
+      await once(sock, 'close')
+    }
+
+    expect(seen).toEqual([
+      { command: commandId, encodedCommand: enc },
+      { command: undefined, encodedCommand: undefined },
+    ])
   })
 })
