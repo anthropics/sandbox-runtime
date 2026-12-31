@@ -68,6 +68,8 @@ export interface FsWriteRestrictionConfig {
   literalAllowOnly?: string[]
   denyWithinAllow: string[]
   literalDenyWithinAllow?: string[]
+  /** `allowOnly` is the root, and only the caller's own denies apply. */
+  allowByDefault?: true
 }
 
 /**

@@ -459,7 +459,9 @@ Uses an **allow-only pattern** - all network access is denied by default.
   - IPv6 literals must be bracketed, RFC 3986-style: `[::1]`, `[2001:db8::1]:443`. An unbracketed multi-colon entry is rejected as ambiguous (`2001:db8::1:443` is itself a valid address).
 - `network.deniedDomains` - Array of denied domains (checked first, takes precedence over allowedDomains). Same `:port` suffix, and a bare `*` (or `*:22`) is accepted for deny-all.
 - `network.deniedDomainReasons` - Optional map from a `deniedDomains` entry (matched by exact string) to a model-facing reason that appears in the `<sandbox_violations>` line when that entry denies a connection — say what is blocked and the sanctioned alternative (e.g. `{"github.com:22": "SSH pushes to GitHub are blocked; use an https:// remote"}`). Entries without a reason report a generic one. For SSH destinations (port 22), the reason is also delivered in-band: an SSH client tunneled through a no-auth SOCKS ProxyCommand (e.g. BSD `nc -X 5`) receives a pre-key-exchange SSH disconnect whose description is the reason, which OpenSSH prints verbatim — keep such reasons under ~400 ASCII characters, imperative first, since OpenSSH truncates and escapes non-ASCII. A client that does authenticate, as the `GIT_SSH_COMMAND` srt injects does, gets the reason on any port as the status phrase of the `403` that answers its CONNECT, which is what that command, and many an HTTP client, prints. There it is cleaned and cut as in the violation line, and every non-ASCII character becomes `?`, since clients disagree on how to read one in a status line.
+- `network.allowRead`, `allowWrite`, `askRead`, `askWrite`, `denyRead`, `denyWrite` - Rules on requests, see below.
 - `network.allowLocalBinding` - Let sandboxed commands use local ports directly (boolean, default: false). macOS: bind and accept on any local port, and connect to `localhost` on any port. The macOS outbound side of this allowance is `(remote ip "localhost:*")`, which matches `127.0.0.1` and `::1` but not the IPv4-mapped form `::ffff:127.0.0.1` that a dual-stack socket (`AF_INET6` with `IPV6_V6ONLY` off — the JVM's default, and what gRPC's C core does, see #494) produces when it connects to an IPv4 literal; Seatbelt's host token is limited to `localhost` or `*`, so the mapped form cannot be admitted without also admitting non-loopback destinations. Such a connect fails with `EPERM`: use an `AF_INET` socket, or for the JVM rely on the `-Djava.net.preferIPv4Stack=true` that srt already injects (see "JVM tools"). Windows: connect to loopback addresses on any TCP or UDP port; it is part of the machine-wide install, see [Local servers on Windows](#local-servers-on-windows). Linux: ignored — the sandbox has its own network namespace, whose loopback is always usable and is not the host's.
+- `network.allowLocalPorts` - macOS only: ports on `localhost` that sandboxed commands may connect to directly (e.g. `[5432]`). Grants no binding or accepting. What listens there runs outside the sandbox, so a local proxy on such a port carries traffic past the allowlist.
 
 **Resolved-address check.** The allow/deny lists match by _name_, but whoever controls a permitted name's DNS (or any label under a permitted wildcard) controls what it resolves to. So before dialing an allowed **hostname** directly, the proxy resolves it once, drops any address in a denied set, and connects to a surviving address (the address that passed the check is the one dialed — there is no second lookup). If nothing survives, the connection is refused like any other policy denial: HTTP/CONNECT get `403` (`X-Proxy-Error: blocked-by-sandbox-runtime`, the reason in the body and, for a CONNECT, as the status phrase), SOCKS gets "connection not allowed by ruleset", and a `deny network-outbound host:port (resolved to a loopback address)` line — naming the class of address (loopback, link-local, this host's, cloud metadata, deny-listed, listed, …), not the address itself, which only the debug log carries — is recorded in the violation store.
 
@@ -492,6 +494,34 @@ These two are read at each CONNECT, so `updateConfig` changes them for the tunne
   }
 }
 ```
+
+**Rules on requests.** These lists are named and written like the filesystem's. A read is a `GET` or `HEAD` request with no body, and anything else is a write. A write gets an answer too, so `allowWrite` covers reads, and `askRead` and `denyRead` cover writes.
+
+```json
+{
+  "network": {
+    "allowedDomains": [],
+    "deniedDomains": [],
+    "tlsTerminate": {},
+    "allowRead": ["docs.example.com"],
+    "allowWrite": ["git.example.com"],
+    "denyWrite": [
+      "git.example.com/admin",
+      {
+        "path": "git.example.com/**/git-receive-pack",
+        "unless": ["git.example.com/my-org"],
+        "reason": "Push to my-org only"
+      }
+    ]
+  }
+}
+```
+
+- An entry is a host as in `allowedDomains`, then an optional path with the filesystem's globs. In the ask and deny lists a host takes `*` anywhere (`*-upload.example.com`), and a `*` in the path matches `/` too, as a segment can hold `%2F`. The path is matched decoded, in any letter case and without the query. An entry covers what is under it, except a glob in an allow list or in `unless`, which matches exactly.
+- A deny beats an ask, and an ask beats an allow. Unlike for files, `allowRead` doesn't reopen `denyRead`: exceptions go in `unless`.
+- A host in `allowRead` or `allowWrite` needs no `allowedDomains` entry, but masked credentials still go by `allowedDomains`. A request to it that neither list covers is asked about, whatever `allowedDomains` says.
+- A host whose requests a rule has to read is refused unless `tlsTerminate` was set when the proxy started and `excludeDomains` leaves the host out. A tunnel to it that hides the requests, such as SSH or SOCKS, is asked about, or refused where a deny rule names the host.
+- Library consumers answer what is asked with `network.ruleCallbacks.ask`, and judge an entry's `when` with `ruleCallbacks.holds`. Without them, both are refused.
 
 **Request rewriting** (with `network.filterRequest`, set by library consumers): an allow decision may also carry header edits (`removeHeaders`, `setHeaders`) and an `onResponse` observer, and a deny decision may choose its status (403 by default). These options are read when the proxy starts; `updateConfig` does not change them.
 
@@ -600,8 +630,24 @@ Examples:
 - `git.safeDirectories` - Directories git should treat as `safe.directory` inside the sandbox, where the working tree is owned by another user — the repository top level when the command runs from a subdirectory, say. Injected through `GIT_CONFIG_*` environment variables, and it grants no write access of its own.
 - `credentials` - Environment variables (`credentials.envVars`) and files (`credentials.files`) the sandboxed command must not read the real values of. `mode: "deny"` withholds the value; `mode: "mask"` puts a sentinel in its place inside the sandbox and has the proxy substitute the real value back on egress to the hosts that entry's `injectHosts` lists (default: `network.allowedDomains`). Masking requires `network.tlsTerminate`, so the real value only leaves over a verified TLS connection, unless `credentials.allowPlaintextInject` opts out. Files are masked on Linux only; macOS denies a masked file instead.
 - `allowAppleEvents` - Allow sending Apple Events and Launch Services open requests from the macOS sandbox (boolean, default: false). Without this, commands like `open`, `osascript`, and anything that opens URLs or scripts other apps via AppleScript fail with AppleScript error `-600` ("Application isn't running") or LaunchServices errors (`-10822`, `-54`). **Security warning:** enabling this means the sandbox no longer provides code-execution isolation. A sandboxed command can launch other applications via `open` with no user prompt, and anything it launches runs outside the sandbox's filesystem and network restrictions; scripting already-running apps via Apple Events is additionally gated by the user's per-app TCC automation consent. Embedders should only source this option from trusted user-level configuration — never from project-local files in a checked-out repository, which would let an attacker-authored project elevate its own sandbox permissions.
+- `default` - `"deny"` (default) or `"allow"`: what happens to whatever no section names. `"allow"` is macOS only and needs `network.default: "deny"`, the only value that key takes. It restricts only the network, and the ways a command could get another program to use it: Apple Events, Launch Services, launchd jobs, Mach services, mounts, signals, raw packets, Unix sockets and typing into the terminal. Everything else is allowed, unless `filesystem.default` is `"deny"`, which keeps the full sandbox. Commands get a `TMPDIR` of their own under `/private/tmp`, where they may create Unix sockets, and `tmux` starts a server there. `NODE_USE_ENV_PROXY=1` is set, so that Node's `fetch` uses the proxy. That needs Node 22.21 or later, or 24.5 or later: an older Node's `fetch` ignores the proxy and fails. A command wrapped with filesystem lists or credential env rules of its own keeps the default profile. When SRT itself runs inside any SRT sandbox (`SANDBOX_RUNTIME` is set and macOS refuses a second profile), the command runs under the outer one, so only the outer sandbox's rules apply. **Security warning:** this stops a command from reaching other hosts, not from writing a file that later runs outside the sandbox, such as a shell startup file.
+- `filesystem.default` - `"deny"` or `"allow"`, falling back to the top-level `default`: whether a path that no list names is writable. Reads are allowed either way. With `"allow"` (macOS and Linux), `denyRead` and `denyWrite` apply and the mandatory deny paths do not, so list what must stay as it is, such as the embedder's own settings, or the folder of a socket whose server runs what it is sent. On macOS a `denyWrite` path also holds through a linked folder. `filesystem.disabled: true` is unchanged and still ignores every list, and `disabled: false` wins over `"allow"`.
 
 ### Common Configuration Recipes
+
+**Restrict only the network** (macOS):
+
+```json
+{
+  "default": "allow",
+  "network": {
+    "default": "deny",
+    "allowedDomains": ["github.com"],
+    "deniedDomains": []
+  },
+  "filesystem": { "denyRead": [], "allowWrite": [], "denyWrite": ["~/.aws"] }
+}
+```
 
 **Allow GitHub access** (all necessary endpoints):
 
@@ -729,9 +775,7 @@ The package includes pre-generated seccomp BPF filters for x86-64 and arm archit
 
 **macOS requires:**
 
-- `ripgrep` - Fast search tool for deny path detection
-  - Install via Homebrew: `brew install ripgrep`
-  - Or download from: https://github.com/BurntSushi/ripgrep/releases
+- No additional dependencies.
 
 **Windows requires:**
 
@@ -822,7 +866,7 @@ The library always passes `--write-restricted-token` to `srt-win exec`: there is
 
 ### Reading your user profile
 
-Installing the sandbox makes your user profile readable to sandboxed commands, except for the credential stores listed below — as on macOS and Linux, where reads are open by default. Tools installed under the profile run, and npm, pip, NuGet, Maven, Gradle and git find your configuration, including the sign-in for a private package feed.
+Installing the sandbox makes the tool directories of your user profile readable to sandboxed commands: the places where per-user tools install themselves — `AppData\Local\Programs`, `AppData\Roaming\npm`, `go`, `.nuget` and the rest of the list below — and the configuration files the package managers read. Tools installed under the profile run, and npm, pip, NuGet, Maven, Gradle and git find your configuration, including the sign-in for a private package feed. Everything else in the profile — your documents, desktop and downloads, your projects, the data of other applications under `AppData` — stays unreadable, and the credential stores listed below are denied outright.
 
 The read access is a grant kept on disk. `windows-install` (`installWindowsSandbox()` / `installWindowsSandboxAsync()`) applies it right after the elevated step, without elevation, as the user who ran the install and for that user's profile:
 
@@ -839,24 +883,43 @@ const r = await installWindowsSandboxAsync({
 - The elevation prompt may be answered by another (administrator) account; the grant is still made by, and for, the user whose process called the install.
 - The grant is applied only when the installing process runs as the person using the session it is in. An install run as another account on someone's desktop (an administrator's elevated prompt, `runas`), as a service account (a machine-wide deployment), or where the session's owner cannot be determined, applies no grant and says why in `profileGrant.reason`. That person then runs the install, or `grantWindowsProfileRead({ srtWin })` (`srt-win profile grant`), as themselves.
 - `onProfileGrantStart` receives one line describing what is about to become readable (`windowsProfileGrantNotice()`), for you to show; `windows-install` prints it.
-- If the grant fails or times out, the install throws `profile_grant_failed`: the account and the filters are installed, the grant is recorded as incomplete, and no session starts on it. Run the install or `grantWindowsProfileRead()` again to finish it. If the grant was not attempted because sandbox sessions or commands are running, or because another profile operation is, the install throws `profile_grant_blocked_by_session` or `profile_operation_in_progress` instead: the account and the filters are installed, nothing was written, and a grant made earlier is still the current one.
+- If the grant fails or times out, the install throws `profile_grant_failed`: the account and the filters are installed, the grant is recorded as incomplete, and the next `initialize()` finishes it, or run the install or `grantWindowsProfileRead()` again. To stop it instead, use `forgetWindowsProfileRead()`. If the grant was not attempted because sandbox sessions or commands are running, or because another profile operation is, the install throws `profile_grant_blocked_by_session` or `profile_operation_in_progress` instead: the account and the filters are installed, nothing was written, and a grant made earlier is still the current one.
+- `profileInclude` (`--profile-include <path>`, repeatable) adds directories to the list — see [What is readable](#what-is-readable).
 - `skipProfileGrant: true` (`windows-install --skip-profile-grant`) installs without it. The sandbox then works as it does without the grant: sessions run, and nothing in the profile is readable beyond `filesystem.allowRead`.
 
-**The grant being there is the switch.** `initialize()` never writes or refreshes it. With no grant recorded — skipped at install, or removed with `profile forget` — a session runs exactly as it would without this feature, and `SandboxManager.getWindowsProfileRead()` returns `'absent'`. With a current grant it returns `'granted'`. `initialize()` rejects, with `profile_grant_outdated`, only when a grant is recorded that cannot be relied on: its run did not finish, it was made by a release with an older exclusion list (a path excluded since would otherwise stay readable) or for another profile directory, or its record is unreadable or lacks its list of exclusions. Then run `grantWindowsProfileRead()` (or `windows-install`) again, or `forgetWindowsProfileRead()` to go without.
+**The grant being there is the switch.** `initialize()` does not create it. With no grant recorded — skipped at install, or removed with `profile forget` — a session runs exactly as it would without this feature, and `SandboxManager.getWindowsProfileRead()` returns `'absent'`. With a current grant it returns `'granted'`. `initialize()` rejects, with `profile_grant_outdated`, only when a grant is recorded that cannot be relied on: its run did not finish, it was made by a release with another list of what is readable and what is excluded (a path excluded since would otherwise stay readable, and a directory dropped from the list would too) or for another profile directory, or its record is unreadable or lacks its list of exclusions. Then run `grantWindowsProfileRead()` (or `windows-install`) again, or `forgetWindowsProfileRead()` to go without.
 
-**What it does.** The grant is read + execute for the sandbox group, never write. Starting at the profile directory, each directory is handled in one of two ways:
+**A release that narrows the list narrows your grant by itself.** When a grant was made with an older list, on this same profile, or a grant's own run was cut short, `initialize()` runs the grant again before the session starts, as you and without a prompt: entries that have left the list are removed, with what they handed down to everything beneath them, and any empty directories the grant created for them. This can take minutes on a large profile, once; `initialize()` gives it the same 30 minutes as the install (a run that takes longer rejects with `srt_win_timeout` and no session starts; the next start skips the trees it finished, but a single tree is walked again from its top), and `onWindowsProfileGrantProgress` in its options reports progress so you can tell the user why the session has not started. It needs no other sandbox session or command running, and rejects with `profile_grant_blocked_by_session` if one is. A recorded object that no longer exists is simply dropped, and one that has moved has its entry taken off where it now is. A run that does not finish (it fails, times out, or another session is running) makes `initialize()` reject with a typed error. A run that finishes but could not remove some entries (access denied, an unreachable volume) **does not stop the session**: `getWindowsProfileReadWarnings()` lists each path as `profile_stale_allow`, and `getWindowsProfileReadRefresh()` returns the run's result. **A path listed in that warning may stay readable to sandboxed commands until the entry is removed.** Those entries stay recorded, and `initialize()` tries them again, on those paths alone: at most every six hours, on local volumes only, and never keeping another starting session out. That attempt is stopped after about ten seconds, so an entry on a tree too large to walk in that time is not cleared at a session start and keeps its warning; `srt-win profile retry-stale` tries them all at any time. The warning is shown at every start until the entry is gone. A list that widens what is readable is never applied this way, nor is a grant made for another profile, a removal that was cut short, or a record newer than this release: those reject with `profile_grant_outdated`.
 
-- a directory that could hold an excluded path — the profile directory itself, `AppData`, `AppData\Roaming`, `AppData\Local` and its children, `.config`, `.cargo`, `.gradle`, … — can be listed and passed through, and its children are granted one by one. Its files are readable (in the profile directory itself: only the files named below), each through an entry of its own;
-- every other directory is granted whole, with everything in it.
+#### What is readable
 
-No excluded path ever sits beneath a directory that is granted whole, so an excluded directory or file that is deleted and created again, or replaced by a rename, does not become readable.
+The grant is read + execute for the sandbox group, never write, on these directories of your profile (`%USERPROFILE%` unless marked; `%APPDATA%` is `AppData\Roaming` and `%LOCALAPPDATA%` is `AppData\Local`, or wherever the known folders really are):
+
+| Directory | For |
+| --- | --- |
+| `%LOCALAPPDATA%\Programs` | python.org's Python, Git for Windows, VS Code, Node and other per-user installs |
+| `%LOCALAPPDATA%\Microsoft\WinGet` | winget packages and the links to their executables |
+| `%APPDATA%\npm` | npm global installs and their shims |
+| `%APPDATA%\nvm`, `%APPDATA%\fnm`, `%LOCALAPPDATA%\fnm_multishells`, `%LOCALAPPDATA%\Volta`, `%LOCALAPPDATA%\pnpm` | the Node version managers, and pnpm |
+| `go`, `.dotnet`, `%LOCALAPPDATA%\Microsoft\dotnet`, `.bun`, `.deno`, `.jdks`, `pipx`, `miniconda3`, `anaconda3` | those tools' binaries and what they need |
+| `.nuget` | the packages a NuGet restore fetched |
+| `.rustup`, `.cargo` | the Rust toolchains; cargo's shims, registry and config (`credentials` and `credentials.toml` stay denied) |
+| `.m2`, `%APPDATA%\pip`, `pip`, `%APPDATA%\NuGet`, `.gradle`, `.config\git`, `.config\pip`, `%APPDATA%\Python`, `.pyenv` | the configuration of Maven, pip, NuGet, Gradle and git (the rest of `.config` is not readable, and the credential stores under `.config` and `.gradle` stay denied); the Python user site-packages; pyenv-win's Pythons |
+| `.npmrc`, `.gitconfig` | the two files of the profile directory itself that are readable |
+
+A listed directory is granted whole, with one inheriting entry, so what a tool installs into it later is readable at once — unless an excluded path could lie beneath it (`.cargo`, `.config\git`, `.gradle`; every child of `%LOCALAPPDATA%` and of `%LOCALAPPDATA%\Microsoft`, and every application directory directly under `%LOCALAPPDATA%\Programs` and `%LOCALAPPDATA%\Microsoft\WinGet\Packages`, where an application may keep an embedded browser profile; so `Programs\nodejs`, VS Code, `pnpm` and Volta are among these): then the directory can be listed and passed through, and its children are granted one by one, each file through an entry of its own. The profile directory itself and every directory on the way to a listed or an excluded path (`AppData`, `AppData\Roaming`, `AppData\Local`, `AppData\Local\Microsoft`, …) can be listed and passed through as well; their other files are not readable.
+
+**An unlisted directory is not readable through the grant.** Most get no entry at all. Your documents, your projects, `%APPDATA%\Code`, `%APPDATA%\Anthropic` are not readable through the grant, and they are not denied either: a session that needs one names it in `filesystem.allowRead`, or works in it as its working directory, as it would a directory outside the profile. A directory a tool keeps somewhere the list does not name can be added to the grant instead, for every session: `profileInclude: ['tools\\cargo']` to the install, `include: [...]` to `grantWindowsProfileRead()`, or `srt-win profile grant --include <path>` (repeatable; absolute, or relative to the profile). Added inclusions are recorded with the grant (`extraInclusions` in its status) and stay on later runs that do not name them; `replaceInclusions: true` (`--replace-includes`) makes the given list the whole added list. An inclusion that is an excluded path or lies inside one is refused, and so is the temporary directory or anything in it; one that lies above an excluded path is admitted and granted child by child. Nothing removes a built-in entry.
+
+No path the exclusion list matches ever sits beneath a directory that is granted whole, so an excluded directory or file that is deleted and created again, or replaced by a rename, does not become readable. The list matches what it names and no deeper: its embedded browser rules cover `EBWebView` and `<exe>.WebView2\EBWebView` directly in an application's directory under `%LOCALAPPDATA%\Programs` and `WinGet\Packages`, not nested further (`Programs\Vendor\App\EBWebView` is not matched, and is readable if `Programs\Vendor\App` is granted whole).
 
 **What it does not do.**
 
 - It grants no write access. Sandboxed commands still write only where `filesystem.allowWrite` says, and the sandboxed process keeps its own `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP` — tools write caches under those.
-- It does not follow links. Junctions, symbolic links and cloud-only (placeholder) directories are skipped and reported, wherever the walk meets one, and nothing is written through one.
-- **New items need a refresh.** Something created later directly in the profile directory, or in another directory whose children are granted one by one, is not readable until `grantWindowsProfileRead()` (or `windows-install`) runs again. Items created inside a directory that was granted whole are readable at once.
-- **It is not per session, and not per user.** Once granted, any sandboxed session on the machine can read your profile, whatever its own configuration says, until the grant is removed — see [Shared machines](#shared-machines).
+- It does not follow links. Junctions, symbolic links and cloud-only (placeholder) directories are skipped and reported, wherever the walk meets one, and nothing is written through one. Where a listed directory is itself a link into the profile — `.cargo` pointing at `dotfiles\.cargo`, say — the grant follows the link and grants the target in its place, whatever the target holds (the exclusions beneath it keep their denies). A link anywhere else is not followed: if `.cargo\config.toml` or `.gitconfig` is a link into a `dotfiles` directory, its target is not readable until you add it with `--include`.
+- **Names in some unlisted directories can be listed.** A directory an exclusion could lie beneath is a container even when unlisted, so that its deny can be reached: every child of `%LOCALAPPDATA%` and of `%LOCALAPPDATA%\Microsoft`, because an application may keep an embedded browser profile there. Sandboxed commands can list the names of the files and folders directly inside such a directory, though not read them.
+- **New items need a refresh.** Something created or replaced later directly in a directory whose children are granted one by one is not readable until `/sandbox install`, `windows-install`, `grantWindowsProfileRead()` or `srt-win profile grant` runs again, and that needs every sandbox session closed first: a tool installed after the grant under `%LOCALAPPDATA%\Programs`, an updated `node.exe` in `Programs\nodejs`, a new shim in `%LOCALAPPDATA%\pnpm`. Nothing does this by itself: `initialize()` re-runs the grant only when its state is outdated or incomplete, and such a grant still reads as current. Items created inside a directory that was granted whole are readable at once. A new directory the list does not name is never readable through the grant.
+- **It is not per session, and not per user.** Once granted, any sandboxed session on the machine can read those directories of your profile, whatever its own configuration says, until the grant is removed — see [Shared machines](#shared-machines).
 
 **Cost.** The first run sets an entry on every file under the granted directories and on the excluded ones: expect minutes on a large profile, and no other session of yours can start while it runs. A refresh reads one access list per recorded path and writes only what changed.
 
@@ -869,7 +932,7 @@ These configuration files are readable by sandboxed commands. That is deliberate
 | `%USERPROFILE%\.npmrc` | npm |
 | `%APPDATA%\pip\pip.ini`, `%USERPROFILE%\pip\pip.ini`, `%USERPROFILE%\.config\pip\pip.conf` | pip |
 | `%APPDATA%\NuGet\NuGet.Config` | NuGet |
-| `%USERPROFILE%\.m2\settings.xml`, `settings-security.xml` | Maven |
+| `%USERPROFILE%\.m2\settings.xml`, `settings-security.xml`, `settings-security4.xml` | Maven. The last two are the master password files: **readable by design, so a sandboxed command can decrypt the passwords stored in `settings.xml`** |
 | `%USERPROFILE%\.gradle\gradle.properties` | Gradle |
 | `%USERPROFILE%\.gitconfig`, `%USERPROFILE%\.config\git\config` | git |
 
@@ -882,7 +945,7 @@ The sandboxed process has its own profile, so a tool does not look in yours by i
 | `NPM_CONFIG_USERCONFIG` | npm | |
 | `GIT_CONFIG_GLOBAL` | git 2.32+ | replaces both global files; left out when you set it yourself |
 | `PIP_CONFIG_FILE` | pip | read in addition to pip's other files |
-| `MAVEN_ARGS` (`-s … -Dsettings.security=…`) | Maven 3.9+ | older Maven needs `-s` on the command line |
+| `MAVEN_ARGS` (`-s <settings.xml> -Dsettings.security=<settings-security.xml>`) | Maven 3.9+ | no quotes, since `mvn` expands the variable unquoted; a path holding whitespace or a character the launchers treat specially is given by its 8.3 names, or, where no such name is free of them, the variable is withheld and `srt-win profile status` says why under `env_withheld`; older Maven needs `-s` on the command line |
 | `RUSTUP_HOME` | rustup (`cargo`, `rustc`) | a directory: your `RUSTUP_HOME` if you set one, else `%USERPROFILE%\.rustup`; without it rustup's shims find no toolchain |
 | `CARGO_HOME` | cargo | a directory: your `CARGO_HOME` if you set one, else `%USERPROFILE%\.cargo`; read-only — see below |
 | — | NuGet | no variable names the user file: pass `--configfile`, or keep a `NuGet.Config` in or above the project |
@@ -907,7 +970,7 @@ There are two kinds.
 - **Browsers, mail and password managers:** the `User Data` directories of Chrome, Edge and Brave in every channel, Chromium, Vivaldi and Yandex Browser; Opera's directories; the profile directories of Firefox, SeaMonkey and Thunderbird; `EBWebView` directories under `%LOCALAPPDATA%\<app>` and `%LOCALAPPDATA%\Microsoft\<app>`; 1Password, Bitwarden, KeePass, KeePassXC
 - **Windows' own stores,** under both `%APPDATA%\Microsoft` and `%LOCALAPPDATA%\Microsoft`: `Credentials`, `Protect`, `Vault`, `Crypto`, `SystemCertificates`; and `%LOCALAPPDATA%\Microsoft\IdentityCache`, `TokenBroker`, `OneAuth`, `Windows\INetCookies`, `Windows\INetCache`, `Windows\WebCache`
 - **`%LOCALAPPDATA%\Packages`** (packaged applications' data) and this library's own state directory, `%LOCALAPPDATA%\sandbox-runtime` (its CA key is not in the profile: it is in `%ProgramData%\sandbox-runtime`)
-- every other **file directly in the profile directory** except `.npmrc` and `.gitconfig` (not denied, just not granted)
+- every other **file directly in the profile directory** except `.npmrc` and `.gitconfig`, and every **directory the list above does not name** (not denied, just not granted — see [What is readable](#what-is-readable))
 
 **Left ungranted, but not closed:** `%LOCALAPPDATA%\Temp`. Every program you run drops files in the temporary directory, so nothing in it is readable through the grant — a file directly in it is as unreadable as before. But it is not a secret as a whole, and it is where sessions (and this library, for its trust bundle) stage directories of their own: it is not denied, and a session may grant a directory inside it with `filesystem.allowRead` or `allowWrite` as usual. Only a grant of the temporary directory itself, or of a directory above it, is refused, because that would cover everything in it. (The browser caches under `Microsoft\Windows` are protected, not merely ungranted: they hold cookie and history databases and pages fetched with your sign-ins, and nothing stages a session directory in them.)
 
@@ -927,15 +990,15 @@ The last three are what the access lists say when they are read, not what they s
 
 A grant reads as incomplete only when a run was cut short.
 
-The list covers known stores. `AppData` holds the data of every application you run, and an application this list does not know is readable until you exclude its directory.
+The list covers known stores. `AppData` holds the data of every application you run; an application's directory there is not readable unless the list of readable directories names it, or you add it — so an exclusion is needed only for a store that lies inside a readable directory.
 
 #### When the grant changes
 
-The grant is written, refreshed and removed only while no sandbox session or command of yours is running, so that **a session's view of your profile is fixed from its start to its end**. `grantWindowsProfileRead()` (`srt-win profile grant`), `srt-win profile forget` and uninstall write nothing and fail — `profile_grant_blocked_by_session`, `kept_grants_in_use` — while one is; close the running sessions and run it again. A write root kept from an earlier session that is, lies inside, or lies above an exclusion is forgotten by the grant, and named in its output and result (`forgottenRoots`): its inheriting allow would otherwise reach the excluded store, and a session that asks for such a root is refused anyway. That is the price of a refresh: a new top-level item in your profile becomes readable at the next refresh, and a refresh needs the sessions closed. While a grant or a forget runs (half a minute to many minutes on a large profile), a session or command that tries to start fails with `profile_operation_in_progress` — at once where it asks for the grant's status, after about three seconds where it waits for the lock — rather than waiting it out. Every session counts, whatever it was given: `initialize()` registers it with `srt-win`, and a command wrapped with no session behind it registers itself for as long as it runs (one more acquisition of `srt-win`'s lock per such command). A sandboxed command does not outlive its session: `srt-win exec` watches the process that started it, and if that process ends while the command runs — it is killed, or crashes — the command and everything it started are terminated at once and `srt-win exec` exits **26** (`session_ended` from `parseWindowsSandboxError`). So "no session is running" means no sandboxed process is. The refusals name the processes: `kept_grants_in_use` and `profile_grant_blocked_by_session` say for each whether it is a session or command, holds a session grant or deny, or runs on a kept write root.
+The grant is written, refreshed and removed only while no sandbox session or command of yours is running, so that **a session's view of your profile is fixed from its start to its end**. `grantWindowsProfileRead()` (`srt-win profile grant`), `srt-win profile forget` and uninstall write nothing and fail — `profile_grant_blocked_by_session`, `kept_grants_in_use` — while one is; close the running sessions and run it again. A write root kept from an earlier session that is, lies inside, or lies above an exclusion is forgotten by the grant, and named in its output and result (`forgottenRoots`): its inheriting allow would otherwise reach the excluded store, and a session that asks for such a root is refused anyway. That is the price of a refresh: a new item in a directory granted child by child becomes readable at the next refresh, and a refresh needs the sessions closed. While a grant or a forget runs (half a minute to many minutes on a large profile), a session or command that tries to start fails with `profile_operation_in_progress` — at once where it asks for the grant's status, after about three seconds where it waits for the lock — rather than waiting it out. Every session counts, whatever it was given: `initialize()` registers it with `srt-win`, and a command wrapped with no session behind it registers itself for as long as it runs (one more acquisition of `srt-win`'s lock per such command). A sandboxed command does not outlive its session: `srt-win exec` watches the process that started it, and if that process ends while the command runs — it is killed, or crashes — the command and everything it started are terminated at once and `srt-win exec` exits **26** (`session_ended` from `parseWindowsSandboxError`). So "no session is running" means no sandboxed process is. The refusals name the processes: `kept_grants_in_use` and `profile_grant_blocked_by_session` say for each whether it is a session or command, holds a session grant or deny, or runs on a kept write root.
 
 #### Shared machines
 
-The sandbox account and the sandbox group exist once per machine, not once per user. The read grant on your profile is a grant to that group. So once ANY user's profile is granted, sandboxed commands started by ANY local user who can use the sandbox can read that profile (minus the exclusions) — not only commands you start. A person at another account on the same computer can read your documents, source trees and the configuration files listed above by running a sandboxed command.
+The sandbox account and the sandbox group exist once per machine, not once per user. The read grant on your profile is a grant to that group. So once ANY user's profile is granted, sandboxed commands started by ANY local user who can use the sandbox can read the listed directories of that profile — not only commands you start. A person at another account on the same computer can read your per-user tools, the configuration files listed above and any directory you added with `--include` by running a sandboxed command.
 
 On a computer that more than one person has an account on, do not apply the grant: install with `--skip-profile-grant` (`skipProfileGrant: true`), or run `srt-win profile forget` if it is already there. The sandbox works without it.
 
@@ -957,7 +1020,7 @@ The same holds for the write grants kept on project roots (see [The child token 
 
 #### Removing it
 
-`forgetWindowsProfileRead({ srtWin })` or `srt-win profile forget` takes the sandbox group's entry off every recorded path, leaving each access list as it was, and removes the empty directories the grant created. `windows-uninstall` does the same. While a sandbox session or command is running nothing is removed and the call fails with `kept_grants_in_use`, naming the process. `forgetWindowsProfileReadAsync()` is the same removal without blocking the event loop. `srt-win profile status` shows what is recorded. After a removal sessions keep running; they no longer read the profile.
+`forgetWindowsProfileRead({ srtWin })` or `srt-win profile forget` takes the sandbox group's entry off every recorded path, leaving each access list as it was, and removes the empty directories the grant created. `windows-uninstall` does the same. While a sandbox session or command is running nothing is removed and the call fails with `kept_grants_in_use`, naming the process. `forgetWindowsProfileReadAsync()` is the same removal without blocking the event loop. `srt-win profile status` shows what is recorded. After a removal sessions keep running; they no longer read the profile. A recorded path on a volume that cannot be reached, with nothing recorded that could find it when the volume returns, does not hold the removal open: it comes back in `deferred` (`srt-win profile forget --json`), is no longer recorded, and may still carry the entry if the volume returns.
 
 A kept write grant on a volume that cannot be reached — a disk that is not attached, a drive with no media, a locked BitLocker volume, a share that does not answer — cannot be taken off, and does not have to be for `srt-win acl forget` to succeed: it is listed as pending and is removed — by the next session start, `forget` or uninstall — once the volume is back, wherever the directory has been moved to on it. For a volume that will not come back, `srt-win acl forget --drop-pending <path>` gives the record up and says what it leaves behind; nothing else drops one.
 
@@ -967,13 +1030,48 @@ A kept write grant on a volume that cannot be reached — a disk that is not att
 
 Clients with their own TLS stack (msys2 `curl`, git on its OpenSSL backend, Node, Python) are covered by the env-var trust layer: the same trust bundle used on macOS/Linux is passed into the sandbox via `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, etc., and the bundle path is added to the session's `allowRead` grant so the sandbox account can open it.
 
+The MXC backend does not support `network.tlsTerminate`: `initialize()` refuses that combination.
+
 ### Windows-specific configuration
 
 The cross-platform `filesystem` and `network` blocks apply as described above. Windows-only settings live under `windows`:
 
+- `windows.backend` — `'mxc'` or `'srt-win'`. Defaults to `'srt-win'`. `initialize()` throws a `WindowsSandboxError` with code `backend_unsupported` when `'mxc'` cannot run the configuration on this host. Nothing falls back from one backend to the other, so the caller decides what to try next.
 - `windows.proxyPortRange` — `[low, high]` inclusive port range the JS proxies bind inside. **Must match** the range passed to `windows-install --proxy-port-range` (default `[60080, 60089]`) — the WFP loopback PERMIT only covers that range.
 - `windows.sublayerGuid` — WFP sublayer GUID under which the filters were installed. Omit to use the compile-time default; set only when enterprise tooling installed the filters under a custom sublayer.
 - `windows.srtWin.path` — path to the `srt-win` binary. Omit to resolve the packaged `vendor/srt-win/<arch>/srt-win.exe`. Set when embedding `srt-win`'s CLI into a multicall binary; spawns then pass `--srt-win` as `argv[1]` so the embedder's dispatcher can route to `srt_win::run_from_args`.
+
+### MXC backend (experimental)
+
+`windows.backend: 'mxc'` runs commands in an MXC BaseContainer through the [`@microsoft/mxc-sdk`](https://www.npmjs.com/package/@microsoft/mxc-sdk) package (an optional peer dependency that needs Node 24 or later, so install it yourself, or pass your own SDK as `windowsMxcSdk` to `initialize()`). The OS applies the filesystem and network policy for each command, so there is no install step, no sandbox user and no ACL changes. It needs a Windows build with the BaseContainer tier; MXC's AppContainer tiers are never used. An embedder that bundles the SDK passes it to `initialize()` as the `windowsMxcSdk` option, an object with its `probe()` and `spawn()`; the package is then not resolved.
+
+The SDK starts the process itself, so commands start with `spawnSandboxed()` rather than `wrapWithSandboxArgv()`, which throws under this backend:
+
+```typescript
+const proc = await SandboxManager.spawnSandboxed('npm test', { cwd })
+proc.stdout?.pipe(process.stdout)
+proc.stderr?.pipe(process.stderr)
+const { exitCode, timedOut } = await proc.wait()
+proc.dispose()
+```
+
+`spawnSandboxed()` takes the same `commandId` and `commandText` as `wrapWithSandboxArgv()`'s options, so per-command network lists and violation attribution work as on the other backends. `kill()` ends the command and everything it started. Each call checks its own policy with MXC's probe first and throws `backend_unsupported` if the host cannot enforce all of it; nothing falls back to a weaker policy or to srt-win.
+
+What works: the network fence (only the proxy is reachable), reads everywhere on the system drive except the deny-list, writes only inside `allowWrite` and the host's temp folder (by its full path), per-command `allowRead`/`allowWrite`, credential masking of environment variables, and everyday tools such as cmd, PowerShell, git, node and whoami.
+
+Known limitations:
+
+- **MSYS2 programs do not start**: anything built on the MSYS2 runtime (`msys-2.0.dll`) crashes at startup with `0xC0000005` inside a BaseContainer, and Windows writes no crash record for it. That covers Git Bash (`bash.exe`, `sh.exe`), the Unix tools in Git for Windows' `usr\bin`, and git hooks or aliases that run through `sh`. Native `git.exe` works. Use cmd or PowerShell as the shell with this backend.
+- **Sandboxed programs can open windows on the desktop.** UI is on for every command, because with it off any program that loads `user32` or `gdi32` (PowerShell, git, node and most other tools) fails at startup with `0xC0000142`. Clipboard access and input injection stay blocked.
+- **Settings refused under mxc**, with `backend_unsupported`, because MXC cannot express them with the meaning they have elsewhere:
+  - `network.tlsTerminate`, so credential masking of request headers is unavailable.
+  - `filesystem.disabled` at the session level: MXC is allow-list in both directions, and the nearest request would restrict rather than lift restrictions. (Per command it keeps the session's policy, as on srt-win.)
+  - `network.allowLocalBinding: true`, at the session level or per command: nothing outside the container can connect in.
+- **Loopback with a proxy is closed by measurement, not by promise.** MXC 1.0 refuses a host proxy unless `ingress.default` is `allow`, and one without an app identity also needs host loopback allowed. On Windows 11 25H2 (build 26200.9711) that request still admitted no inbound connection, from loopback or the LAN, and blocked outbound connections to loopback ports other than the proxy's. MXC documents no guarantee of either.
+- **`%TEMP%`, `%TMP%` and `%LOCALAPPDATA%` are per-command scratch.** MXC points them at a folder of its own for each command and deletes it when the command ends, so a file written there is not seen by the next command or on the host. Caches kept under `LOCALAPPDATA` (npm, pip and similar) do not persist between commands. The host's own temp folder is still writable by its full path.
+- **The child's environment is sealed**: it gets a fixed set of Windows variables, the proxy settings and srt's own, never the user's profile environment.
+- **Host file I/O can stall** for several seconds while several sandboxed commands run at once.
+- **Bun** needs a build whose `fs` streams accept `windowsHandle`; Node 24 works.
 
 ### Local servers on Windows
 

@@ -1,12 +1,15 @@
 import { describe, expect, test } from 'bun:test'
 import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync, readFileSync } from 'node:fs'
-import { connect, createServer, type Socket } from 'node:net'
+import { createServer as createHttpServer } from 'node:http'
+import { type AddressInfo, connect, createServer, type Socket } from 'node:net'
 import type { Writable } from 'node:stream'
 import { connect as tlsConnect } from 'node:tls'
 import { encodeFrame } from '../src/sandbox/decider-client.js'
 import { generateCa } from '../src/sandbox/mitm-ca.js'
 import { SERVES_EMITTED_CONNECTIONS } from './helpers/emitted-connections.js'
+import { fakeDecider } from './helpers/fake-decider.js'
 
 const ENTRY = new URL('../src/proxy-main.ts', import.meta.url).pathname
 const TASKSET =
@@ -130,6 +133,52 @@ describe('srt-proxy entry', () => {
     lifeline.end()
     expect(await p.exited).toBe(0)
     expect(p.stderr()).toContain('lifeline closed')
+  }, 20_000)
+
+  test('--basic-credential-class sends those classes as HTTP Basic, and the others as before', async () => {
+    const seen: Array<string | undefined> = []
+    const upstream = createHttpServer((req, res) => {
+      seen.push(req.headers.authorization)
+      res.end()
+    })
+    await once(upstream.listen(0, '127.0.0.1'), 'listening')
+    const host = `127.0.0.1:${(upstream.address() as AddressInfo).port}`
+    const p = run([
+      '--listen',
+      '127.0.0.1:0',
+      '--decider-fd',
+      '3',
+      '--plaintext-header-set',
+      '--basic-credential-class',
+      'registry',
+      'mirror',
+    ])
+    const credential = Buffer.from('me:pass word').toString('base64')
+    const { streams } = fakeDecider([host], frame => ({
+      action: 'allow',
+      cred: String(frame.path).slice(1),
+      credential,
+    }))
+    streams.input.pipe(p.child.stdio[3] as Socket).pipe(streams.output)
+    try {
+      const port = await servingPort(p)
+      for (const cls of ['registry', 'mirror', 'api']) {
+        const c = connect(port, '127.0.0.1')
+        c.write(
+          `GET http://${host}/${cls} HTTP/1.1\r\nHost: ${host}\r\nAuthorization: Basic Z3Vlc3Q6\r\nConnection: close\r\n\r\n`,
+        )
+        c.resume()
+        await once(c, 'close')
+      }
+      expect(seen).toEqual([
+        `Basic ${credential}`,
+        `Basic ${credential}`,
+        `Bearer ${credential}`,
+      ])
+    } finally {
+      p.child.kill()
+      upstream.close()
+    }
   }, 20_000)
 
   test('a decider that stops reading stops the proxy, and the request in hand is refused', async () => {

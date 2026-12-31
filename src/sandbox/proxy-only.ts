@@ -39,6 +39,7 @@ import {
 import { createHttpProxyServer, markHandedInConnection } from './http-proxy.js'
 import { createMitmCA, disposeMitmCA, type MitmCA } from './mitm-ca.js'
 import { canonicalizeHost, type DirectLookup } from './parent-proxy.js'
+import type { ParentTunnel } from './parent-tunnel.js'
 import { createResolvedAddressGuard } from './resolved-address-guard.js'
 
 /** The largest request head proxy-only mode parses (see maxHeaderSize). */
@@ -89,6 +90,8 @@ export type ProxyOnlyOptions = {
   plaintextHeaderSet?: boolean
   /** Where credential classes' values go (first match wins; default Bearer). */
   credentialPlacements?: CredentialPlacement[]
+  /** Send every allowed request through this proxy, which then resolves names and vets addresses. */
+  parentTunnel?: ParentTunnel
   /** Upstream CA override for the terminated leg. Test seam. */
   upstreamCA?: string
   /** Called once when the proxy has shut down; `why` names the cause. */
@@ -187,6 +190,7 @@ export function startProxyOnly(opts: ProxyOnlyOptions): ProxyOnly {
     filterRequest: decider.filterRequest,
     stripResponseHeaders: opts.stripResponseHeaders,
     lookupFor,
+    parentTunnel: opts.parentTunnel,
     tlsTerminateUpstreamCA: opts.upstreamCA,
   })
   const takesEmittedConnections = server.listenerCount('connection') > 0
