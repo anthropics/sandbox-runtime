@@ -1255,6 +1255,7 @@ function generateSandboxProfile({
     '  (sysctl-name "kern.osvariant_status")',
     '  (sysctl-name "kern.osversion")',
     '  (sysctl-name "kern.secure_kernel")',
+    '  (sysctl-name "kern.sysv.semmns")',
     '  (sysctl-name "kern.tcsm_available")',
     '  (sysctl-name "kern.tcsm_enable")',
     '  (sysctl-name "kern.usrstack64")',
